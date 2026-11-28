@@ -1,0 +1,106 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sqlite3
+from threading import Thread
+
+import pytest
+import yaml
+
+from campusspot.api_store import BookingStore
+from campusspot.http_api import BookingHandler
+from campusspot.job_api import BookingAPI
+from campusspot.limit_check import FixedClock
+
+BODY = {"space_id": "CW-10", "start_time": "2030-01-01T09:00:00Z",
+        "end_time": "2030-01-01T10:00:00Z"}
+HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
+           "Content-Type": "application/json", "Idempotency-Key": "booking-1"}
+
+
+@contextmanager
+def running(db):
+    clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
+    with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
+        server.api = BookingAPI(BookingStore(db), clock=clock)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def request(port, method="POST", path="/jobs", body=BODY, headers=HEADERS):
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request(method, path, json.dumps(body) if method == "POST" else None, headers)
+        response = conn.getresponse()
+        assert response.getheader("Cache-Control") == "no-store"
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def test_concurrent_creation_and_replay_after_restart(tmp_path):
+    db = tmp_path / "api.db"
+    with running(db) as first, running(db) as second, ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(request, [first, second])
+        assert a == b and a[0] == 201
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+    with running(db) as port:
+        job = "/jobs/" + a[1]["job_id"]
+        assert request(port, "GET", job) == (200, a[1])
+        status, result = request(port, "GET", job + "/result")
+        assert status == 200 and result["job_id"] == a[1]["job_id"]
+        assert [c["tool"] for c in result["checks"]] == ["access_rights", "limit_check", "conflict_check"]
+        assert all(c["passed"] for c in result["checks"])
+        for path in [job, job + "/result"]:
+            assert request(port, "GET", path, headers={**HEADERS, "X-User-Id": "bob"})[0] == 404
+        assert request(port, body={**BODY, "end_time": "2030-01-01T15:00:00+05:00"}) == a
+        status, error = request(port, body={**BODY, "space_id": "CW-11"})
+        assert (status, error["code"]) == (409, "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
+
+
+@pytest.mark.parametrize("changes,headers,status,code", [
+    ({"role": "admin"}, {}, 400, "VALIDATION_ERROR"),
+    ({}, {"X-User-Role": ""}, 403, "ACCESS_DENIED"),
+    ({}, {"Idempotency-Key": " "}, 400, "VALIDATION_ERROR"),
+    ({"end_time": "2030-01-01"}, {}, 400, "VALIDATION_ERROR"),
+    ({"space_id": "unknown"}, {}, 404, "SPACE_NOT_FOUND"),
+    ({"end_time": "2030-01-01T19:00:00Z"}, {}, 422, "BOOKING_LIMIT_EXCEEDED"),
+    ({"space_id": "ROOM-301"}, {"X-User-Role": "teacher"}, 503, "EXTERNAL_SCHEDULE_UNAVAILABLE"),
+])
+def test_error_contract(tmp_path, changes, headers, status, code):
+    with running(tmp_path / "db") as port:
+        actual, error = request(port, body={**BODY, **changes}, headers={**HEADERS, **headers})
+        assert (actual, error["code"]) == (status, code)
+        assert error["message"] and error["correlation_id"]
+
+
+def test_contract_routes_and_response_fields(tmp_path):
+    docs = Path(__file__).resolve().parents[1] / "docs/api"
+    profile = yaml.safe_load((docs / "jobs-runtime.yaml").read_text("utf8"))
+    design = yaml.safe_load((docs / "openapi.yaml").read_text("utf8"))
+    with running(tmp_path / "db") as port:
+        job_id = None
+        for path, item in profile["paths"].items():
+            method = "post" if "post" in item else "get"
+            status, body = request(port, method.upper(), path.replace("{id}", job_id or ""))
+            assert str(status) in item[method]["responses"] and status < 300
+            job_id = body["job_id"]
+            if path.endswith("/result"):
+                schema = item[method]["responses"]["200"]["content"]["application/json"]["schema"]
+                assert set(body) == set(schema["required"])
+                assert all(set(check) == set(schema["properties"]["checks"]["items"]["required"])
+                           for check in body["checks"])
+            else:
+                schemas = design["components"]["schemas"]
+                assert set(body) == set(schemas["Job"]["required"] + schemas["IntervalFields"]["required"])
+                assert body["status"] in schemas["JobStatus"]["enum"]
