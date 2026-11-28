@@ -86,7 +86,10 @@ class BookingAPI:
             saved = txn.previous(user, key)
             if saved:
                 # Check current permissions before revealing an old booking or key conflict.
-                self._authorize(role, self.spaces.get(saved["space_id"]))
+                if not AccessRightsTool.allows(role, self.spaces.get(saved["space_id"])):
+                    if saved["response_status"] == 403 and saved["fingerprint"] == fingerprint:
+                        return 403, json.loads(saved["response_body"])
+                    raise ApiError(403, "ACCESS_DENIED", "Бронирование этой категории недоступно.")
                 if saved["fingerprint"] != fingerprint:
                     raise ApiError(409, "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH", "Ключ использован для другого запроса.")
                 return saved["response_status"], json.loads(saved["response_body"])
@@ -107,11 +110,6 @@ class BookingAPI:
             response = self._outcome(job)
             txn.save(job, key, fingerprint, response)
             return response
-
-    @staticmethod
-    def _authorize(role, category):
-        if not AccessRightsTool.allows(role, category):
-            raise ApiError(403, "ACCESS_DENIED", "Бронирование этой категории недоступно.")
 
     @staticmethod
     def _outcome(job):

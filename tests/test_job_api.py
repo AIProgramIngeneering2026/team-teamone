@@ -104,3 +104,28 @@ def test_contract_routes_and_response_fields(tmp_path):
                 schemas = design["components"]["schemas"]
                 assert set(body) == set(schemas["Job"]["required"] + schemas["IntervalFields"]["required"])
                 assert body["status"] in schemas["JobStatus"]["enum"]
+
+
+def test_denial_snapshot_and_rollback(tmp_path):
+    db = tmp_path / "db"
+    denied = {**BODY, "space_id": "LAB-01"}
+    with running(db) as port:
+        first = request(port, body=denied)
+        assert first[0] == 403 and request(port, body=denied) == first
+        with sqlite3.connect(db) as conn:
+            conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON api_bookings
+                            BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
+        headers = {**HEADERS, "Idempotency-Key": "retry"}
+        assert request(port, headers=headers)[0] == 500
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+            conn.execute("DROP TRIGGER fail_snapshot")
+        assert request(port, headers=headers)[0] == 201
+
+
+def test_runtime_creation_contract_matches_design():
+    docs = Path(__file__).resolve().parents[1] / "docs/api"
+    profile_text = (docs / "jobs-runtime.yaml").read_text("utf8")
+    profile = yaml.safe_load(profile_text.replace("./openapi.yaml#", "#"))
+    design = yaml.safe_load((docs / "openapi.yaml").read_text("utf8"))
+    assert profile["paths"]["/jobs"]["post"] == design["paths"]["/jobs"]["post"]
