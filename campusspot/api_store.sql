@@ -2,7 +2,7 @@
 CREATE TABLE IF NOT EXISTS api_bookings (
     job_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    request_key TEXT NOT NULL,
+    request_key TEXT,
     fingerprint TEXT NOT NULL,
     space_id TEXT NOT NULL,
     start_time TEXT NOT NULL,

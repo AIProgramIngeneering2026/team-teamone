@@ -18,8 +18,12 @@ _ALLOWED_SPACES = {
 class AccessRightsTool:
     name = "access_rights"
 
+    @staticmethod
+    def allows(role: str, category: str) -> bool:
+        return category in _ALLOWED_SPACES.get(role, ())
+
     def execute(self, params: ToolParams) -> ToolResult:
-        if params.space_category in _ALLOWED_SPACES.get(params.role, ()):
+        if self.allows(params.role, params.space_category):
             return ToolResult(passed=True, tool_name=self.name)
 
         return ToolResult(
