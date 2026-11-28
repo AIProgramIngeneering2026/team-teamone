@@ -1,0 +1,120 @@
+openapi: 3.1.0
+info:
+  title: CampusSpot Jobs HTTP API
+  version: 0.1.0
+  description: Исполняемый профиль API практики 4. Время имеет точность до микросекунд.
+security:
+  - TrustedGateway: []
+components:
+  securitySchemes:
+    TrustedGateway: {$ref: './openapi.yaml#/components/securitySchemes/TrustedGateway'}
+  responses:
+    Job:
+      description: Текущее состояние брони владельца.
+      headers:
+        Cache-Control: {$ref: './openapi.yaml#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: './openapi.yaml#/components/schemas/Job'}
+paths:
+  /jobs:
+    parameters:
+      - {$ref: './openapi.yaml#/components/parameters/UserId'}
+      - {$ref: './openapi.yaml#/components/parameters/UserRole'}
+    post:
+      operationId: createJob
+      summary: Создать и подтвердить бронь (UC-02, UC-05, UC-06)
+      description: |
+        Проверки выполняются синхронно. Сервер проверяет категорию помещения, лимит
+        в 4 часа, максимум 2 активные брони (REQUESTED или CONFIRMED) и доступность.
+        Проверка лимитов, проверка пересечений с другими бронями и ремонтом и запись
+        итогового результата согласованы атомарно. При предметном отказе заявка
+        переходит в CANCELLED. Если попытки проверить расписание исчерпаны, сервер
+        сохраняет CANCELLED и освобождает зарезервированный ключ в одной транзакции.
+        После такого ответа 503 клиент может повторить запрос с тем же ключом и параметрами,
+        чтобы запустить проверку заново.
+        Повтор успешного создания с тем же ключом и параметрами возвращает исходный
+        201 с сохранённым телом ответа, даже если бронь позже перенесли или отменили.
+        Создание, проверки и уведомление о подтверждении при таком повторе не выполняются.
+        Тело содержит только поля бронирования. Поля user_id, role и status
+        отклоняются с 400 VALIDATION_ERROR.
+        Если имя обязательной проверки из конфигурации отсутствует в реестре,
+        операция завершается с 400 UNKNOWN_OPERATION до создания брони.
+      parameters:
+        - $ref: './openapi.yaml#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './openapi.yaml#/components/schemas/CreateJob'
+            example: {space_id: CW-10, start_time: '2026-11-20T14:00:00+05:00', end_time: '2026-11-20T16:00:00+05:00'}
+      responses:
+        '201':
+          description: Бронь подтверждена при создании. При повторе возвращается сохранённый ответ создания.
+          headers:
+            Cache-Control: {$ref: './openapi.yaml#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: './openapi.yaml#/components/schemas/Job'
+                  - properties:
+                      status: {const: CONFIRMED}
+              examples:
+                confirmed: {$ref: './openapi.yaml#/components/examples/ConfirmedJob'}
+        '400': {$ref: './openapi.yaml#/components/responses/BadRequest'}
+        '403': {$ref: './openapi.yaml#/components/responses/AccessDenied'}
+        '404': {$ref: './openapi.yaml#/components/responses/SpaceNotFound'}
+        '409': {$ref: './openapi.yaml#/components/responses/CreateConflict'}
+        '413': {$ref: './openapi.yaml#/components/responses/PayloadTooLarge'}
+        '415': {$ref: './openapi.yaml#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: './openapi.yaml#/components/responses/InvalidBookingTime'}
+        '503': {$ref: './openapi.yaml#/components/responses/ScheduleUnavailable'}
+        default: {$ref: './openapi.yaml#/components/responses/UnexpectedError'}
+  /jobs/{id}:
+    parameters:
+      - {$ref: './openapi.yaml#/components/parameters/UserId'}
+      - {$ref: './openapi.yaml#/components/parameters/UserRole'}
+      - {$ref: './openapi.yaml#/components/parameters/JobId'}
+    get:
+      operationId: getJob
+      responses:
+        '200': {$ref: '#/components/responses/Job'}
+        '403': {$ref: './openapi.yaml#/components/responses/AccessDenied'}
+        '404': {$ref: './openapi.yaml#/components/responses/JobNotFound'}
+        default: {$ref: './openapi.yaml#/components/responses/UnexpectedError'}
+  /jobs/{id}/result:
+    parameters:
+      - {$ref: './openapi.yaml#/components/parameters/UserId'}
+      - {$ref: './openapi.yaml#/components/parameters/UserRole'}
+      - {$ref: './openapi.yaml#/components/parameters/JobId'}
+    get:
+      operationId: getJobResult
+      responses:
+        '200':
+          description: Результаты выполненных проверок в порядке запуска.
+          headers:
+            Cache-Control: {$ref: './openapi.yaml#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [job_id, status, checks]
+                properties:
+                  job_id: {$ref: './openapi.yaml#/components/schemas/Identifier'}
+                  status: {$ref: './openapi.yaml#/components/schemas/JobStatus'}
+                  checks:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [tool, passed, code]
+                      properties:
+                        tool: {type: string}
+                        passed: {type: boolean}
+                        code: {type: [string, 'null']}
+        '403': {$ref: './openapi.yaml#/components/responses/AccessDenied'}
+        '404': {$ref: './openapi.yaml#/components/responses/JobNotFound'}
+        default: {$ref: './openapi.yaml#/components/responses/UnexpectedError'}
