@@ -584,6 +584,7 @@ class SqliteJobRepository:
         operation: str,
         payload_hash: str,
         action: Callable[[], tuple[str | None, int, dict[str, Any]]],
+        authorize_replay: Callable[[IdempotencyRecord], None] | None = None,
         target_resource_id: str = "",
     ) -> tuple[IdempotencyRecord, bool]:
         """Атомарно проверяет Idempotency-Key, выполняет action() и сохраняет снимок ответа.
@@ -599,6 +600,8 @@ class SqliteJobRepository:
         with self._write_transaction() as conn:
             existing = self._load_idempotency_record(conn, user_id, idempotency_key)
             if existing is not None:
+                if authorize_replay is not None:
+                    authorize_replay(existing)
                 if (
                     existing.operation != operation
                     or existing.target_resource_id != target_resource_id

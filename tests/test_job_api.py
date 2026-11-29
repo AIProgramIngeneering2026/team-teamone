@@ -11,7 +11,6 @@ from threading import Thread
 import pytest
 import yaml
 
-from campusspot.api_store import BookingStore
 from campusspot.http_api import BookingHandler
 from campusspot.job_api import BookingAPI
 from campusspot.limit_check import FixedClock
@@ -23,10 +22,10 @@ HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
 
 
 @contextmanager
-def running(db):
+def running(db, **options):
     clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
     with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
-        server.api = BookingAPI(BookingStore(db), clock=clock)
+        server.api = BookingAPI(db, clock=clock, **options)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
@@ -42,7 +41,12 @@ def request(port, method="POST", path="/jobs", body=BODY, headers=HEADERS):
         conn.request(method, path, json.dumps(body) if method == "POST" else None, headers)
         response = conn.getresponse()
         assert response.getheader("Cache-Control") == "no-store"
-        return response.status, json.loads(response.read())
+        assert response.getheader("Content-Type") == "application/json"
+        raw = response.read()
+        if method == "HEAD":
+            assert raw == b""
+            return response.status, None
+        return response.status, json.loads(raw)
     finally:
         conn.close()
 
@@ -53,7 +57,7 @@ def test_concurrent_creation_and_replay_after_restart(tmp_path):
         a, b = pool.map(request, [first, second])
         assert a == b and a[0] == 201
         with sqlite3.connect(db) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
     with running(db) as port:
         job = "/jobs/" + a[1]["job_id"]
         assert request(port, "GET", job) == (200, a[1])
@@ -113,12 +117,12 @@ def test_denial_snapshot_and_rollback(tmp_path):
         first = request(port, body=denied)
         assert first[0] == 403 and request(port, body=denied) == first
         with sqlite3.connect(db) as conn:
-            conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON api_bookings
+            conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON idempotency_keys
                             BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
         headers = {**HEADERS, "Idempotency-Key": "retry"}
         assert request(port, headers=headers)[0] == 500
         with sqlite3.connect(db) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
             conn.execute("DROP TRIGGER fail_snapshot")
         assert request(port, headers=headers)[0] == 201
 
@@ -129,3 +133,33 @@ def test_runtime_creation_contract_matches_design():
     profile = yaml.safe_load(profile_text.replace("./openapi.yaml#", "#"))
     design = yaml.safe_load((docs / "openapi.yaml").read_text("utf8"))
     assert profile["paths"]["/jobs"]["post"] == design["paths"]["/jobs"]["post"]
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CUSTOM"])
+def test_unsupported_method(tmp_path, method):
+    with running(tmp_path / "db") as port:
+        status, body = request(port, method, "/jobs/example")
+        assert status == 404
+        if method != "HEAD":
+            assert body["code"] == "NOT_FOUND" and body["correlation_id"]
+
+
+def test_schedule_timeout_retry_and_role_change(tmp_path):
+    class Schedule:
+        calls = 0
+
+        def get_slots_for_space(self, space_id):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError()
+            return []
+
+    body = {**BODY, "space_id": "ROOM-301"}
+    teacher = {**HEADERS, "X-User-Role": "teacher"}
+    with running(tmp_path / "db", schedule=Schedule()) as port:
+        status, error = request(port, body=body, headers=teacher)
+        assert (status, error["code"]) == (503, "EXTERNAL_SCHEDULE_TIMEOUT")
+        assert request(port, body=body, headers=teacher)[0] == 201
+        for replay in (body, BODY):
+            status, error = request(port, body=replay)
+            assert (status, error["code"]) == (403, "ACCESS_DENIED")

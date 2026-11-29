@@ -6,16 +6,18 @@ import re
 import ssl
 from urllib.parse import urlsplit
 
-from .api_store import BookingStore
-from .job_api import ApiError, BookingAPI, ROLES, invalid
-from .registry import UnknownOperation
+from .api.errors import (
+    PayloadTooLargeError, RouteNotFoundError, UnsupportedMediaTypeError,
+    extract_gateway_context, invalid_field, map_exception_to_error, validate_idempotency_key,
+)
+from .job_api import BookingAPI
 
 
 def unique_object(pairs):
     obj = {}
     for name, value in pairs:
         if name in obj:
-            raise invalid("")
+            raise invalid_field("")
         obj[name] = value
     return obj
 
@@ -27,56 +29,55 @@ class BookingHandler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
-            user = self.header("X-User-Id")
-            role = self.header("X-User-Role")
-            if not user or not user.strip() or len(user) > 128 or role not in ROLES:
-                raise ApiError(403, "ACCESS_DENIED", "Требуется контекст пользователя шлюза.")
+            headers = self.headers.items()
+            context = extract_gateway_context(headers)
             path = urlsplit(self.path).path
             if path == "/jobs" and self.command == "POST":
-                key = self.header("Idempotency-Key") or ""
-                if not re.fullmatch(r"[A-Za-z0-9._~-]{1,64}", key):
-                    raise invalid("Idempotency-Key", "header")
-                status, body = self.server.api.create(user, role, key, self.read_body())
+                key = validate_idempotency_key(headers)
+                status, body = self.server.api.create(context.user_id, context.role, key, self.read_body())
             else:
                 match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
                 if self.command != "GET" or not match:
-                    raise ApiError(404, "NOT_FOUND", "Операция не найдена.")
-                status, body = self.server.api.read(user, match[1], result=bool(match[2]))
-        except ApiError as error:
-            status, body = error.status, error.body
-        except UnknownOperation:
-            error = ApiError(400, "UNKNOWN_OPERATION", "Обязательная проверка отсутствует.")
-            status, body = error.status, error.body
-        except Exception:
-            error = ApiError(500, "INTERNAL_ERROR", "Не удалось обработать запрос.")
-            self.log_error("request failed: %s", error.body["correlation_id"])
-            status, body = error.status, error.body
+                    raise RouteNotFoundError()
+                status, body = self.server.api.read(context.user_id, match[1], result=bool(match[2]))
+        except Exception as exc:
+            error = map_exception_to_error(exc)
+            status, body = error.to_status_and_body()
+            if status >= 500:
+                self.log_error("request failed: %s", error.correlation_id)
         payload = json.dumps(body, ensure_ascii=True, sort_keys=True).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != "HEAD":
+            self.wfile.write(payload)
 
     do_GET = do_POST = dispatch
 
+    def send_error(self, code, message=None, explain=None):
+        if code == 501:
+            self.dispatch()
+        else:
+            super().send_error(code, message, explain)
+
     def read_body(self):
         if self.headers.get_content_type() != "application/json":
-            raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Передайте JSON.")
+            raise UnsupportedMediaTypeError()
         size = self.header("Content-Length") or ""
         if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]+", size):
-            raise invalid("Content-Length", "header")
+            raise invalid_field("Content-Length", "header")
         size = size.lstrip("0") or "0"
         if len(size) > 5 or int(size) > 16384:
-            raise ApiError(413, "PAYLOAD_TOO_LARGE", "Тело превышает 16 КиБ.")
+            raise PayloadTooLargeError()
         try:
             data = self.rfile.read(int(size))
             if len(data) != int(size):
-                raise invalid("")
+                raise invalid_field("")
             return json.loads(data.decode("utf8"), object_pairs_hook=unique_object)
         except (ValueError, RecursionError):
-            raise invalid("") from None
+            raise invalid_field("") from None
 
 
 def main():
@@ -93,7 +94,7 @@ def main():
     tls.load_cert_chain(args.cert, args.key)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
-        server.api = BookingAPI(BookingStore(args.db))
+        server.api = BookingAPI(args.db)
         server.serve_forever()
 
 
