@@ -6,6 +6,10 @@ from pathlib import Path
 import sqlite3
 
 from .conflict_check import BookingSlot
+from .storage.migrations import apply_migrations_to_path
+
+
+API_MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations" / "http"
 
 
 class BookingTransaction:
@@ -49,8 +53,7 @@ class BookingTransaction:
 class BookingStore:
     def __init__(self, path):
         self.path = path
-        with closing(sqlite3.connect(path)) as conn:
-            conn.executescript(Path(__file__).with_name("api_store.sql").read_text("utf-8"))
+        apply_migrations_to_path(path, migrations_dir=API_MIGRATIONS_DIR)
 
     @contextmanager
     def transaction(self):

@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -7,14 +7,16 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import Thread
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
-from campusspot.api_store import BookingStore
+from campusspot.api_store import API_MIGRATIONS_DIR, BookingStore
 from campusspot.http_api import BookingHandler
 from campusspot.job_api import BookingAPI
 from campusspot.limit_check import FixedClock
+from campusspot.storage.migrations import apply_migrations_to_path, get_applied_migrations
 
 BODY = {"space_id": "CW-10", "start_time": "2030-01-01T09:00:00Z",
         "end_time": "2030-01-01T10:00:00Z"}
@@ -23,10 +25,10 @@ HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
 
 
 @contextmanager
-def running(db):
+def running(db, *, schedule=None):
     clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
     with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
-        server.api = BookingAPI(BookingStore(db), clock=clock)
+        server.api = BookingAPI(BookingStore(db), clock=clock, schedule=schedule)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
@@ -41,6 +43,7 @@ def request(port, method="POST", path="/jobs", body=BODY, headers=HEADERS):
     try:
         conn.request(method, path, json.dumps(body) if method == "POST" else None, headers)
         response = conn.getresponse()
+        assert response.headers.get_content_type() == "application/json"
         assert response.getheader("Cache-Control") == "no-store"
         return response.status, json.loads(response.read())
     finally:
@@ -61,27 +64,84 @@ def test_concurrent_creation_and_replay_after_restart(tmp_path):
         assert status == 200 and result["job_id"] == a[1]["job_id"]
         assert [c["tool"] for c in result["checks"]] == ["access_rights", "limit_check", "conflict_check"]
         assert all(c["passed"] for c in result["checks"])
-        for path in [job, job + "/result"]:
-            assert request(port, "GET", path, headers={**HEADERS, "X-User-Id": "bob"})[0] == 404
+        assert request(port) == a
         assert request(port, body={**BODY, "end_time": "2030-01-01T15:00:00+05:00"}) == a
         status, error = request(port, body={**BODY, "space_id": "CW-11"})
         assert (status, error["code"]) == (409, "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT job_id FROM api_bookings").fetchall() == [(a[1]["job_id"],)]
 
 
-@pytest.mark.parametrize("changes,headers,status,code", [
-    ({"role": "admin"}, {}, 400, "VALIDATION_ERROR"),
-    ({}, {"X-User-Role": ""}, 403, "ACCESS_DENIED"),
-    ({}, {"Idempotency-Key": " "}, 400, "VALIDATION_ERROR"),
-    ({"end_time": "2030-01-01"}, {}, 400, "VALIDATION_ERROR"),
-    ({"space_id": "unknown"}, {}, 404, "SPACE_NOT_FOUND"),
-    ({"end_time": "2030-01-01T19:00:00Z"}, {}, 422, "BOOKING_LIMIT_EXCEEDED"),
-    ({"space_id": "ROOM-301"}, {"X-User-Role": "teacher"}, 503, "EXTERNAL_SCHEDULE_UNAVAILABLE"),
-])
-def test_error_contract(tmp_path, changes, headers, status, code):
+def test_job_status_and_result_are_private(tmp_path):
     with running(tmp_path / "db") as port:
+        status, job = request(port)
+        assert status == 201
+        visitor = {**HEADERS, "X-User-Id": "bob"}
+        for suffix in ("", "/result"):
+            status, error = request(port, "GET", f"/jobs/{job['job_id']}{suffix}", headers=visitor)
+            assert status == 404
+            assert error["code"] == "JOB_NOT_FOUND"
+            assert set(error) == {"code", "message", "correlation_id"}
+
+
+def test_replay_does_not_repeat_schedule_check(tmp_path):
+    schedule = Mock()
+    schedule.get_slots_for_space.return_value = []
+    body = {**BODY, "space_id": "ROOM-301"}
+    headers = {**HEADERS, "X-User-Role": "teacher"}
+
+    with running(tmp_path / "db", schedule=schedule) as port:
+        created = request(port, body=body, headers=headers)
+        assert created[0] == 201
+        assert request(port, body=body, headers=headers) == created
+
+    schedule.get_slots_for_space.assert_called_once_with("ROOM-301")
+
+
+@pytest.mark.parametrize("changes,headers,status,code,field", [
+    pytest.param({"role": "admin"}, {}, 400, "VALIDATION_ERROR", "/role", id="role-in-body"),
+    pytest.param({"status": "USED"}, {}, 400, "VALIDATION_ERROR", "/status", id="status-in-body"),
+    pytest.param({}, {"X-User-Role": ""}, 403, "ACCESS_DENIED", None, id="gateway-role"),
+    pytest.param({}, {"Idempotency-Key": " "}, 400, "VALIDATION_ERROR", "Idempotency-Key", id="key"),
+    pytest.param({"end_time": "2030-01-01"}, {}, 400, "VALIDATION_ERROR", "/end_time", id="date-only"),
+    pytest.param({"end_time": "2030-01-01T08:00:00Z"}, {}, 400, "VALIDATION_ERROR", "/end_time", id="reversed-interval"),
+    pytest.param({"space_id": "unknown"}, {}, 404, "SPACE_NOT_FOUND", None, id="unknown-space"),
+    pytest.param({"end_time": "2030-01-01T19:00:00Z"}, {}, 422, "BOOKING_LIMIT_EXCEEDED", None, id="booking-limit"),
+    pytest.param({"space_id": "ROOM-301"}, {"X-User-Role": "teacher"}, 503, "EXTERNAL_SCHEDULE_UNAVAILABLE", None, id="schedule-unavailable"),
+])
+def test_error_contract(tmp_path, changes, headers, status, code, field):
+    db = tmp_path / "db"
+    with running(db) as port:
         actual, error = request(port, body={**BODY, **changes}, headers={**HEADERS, **headers})
         assert (actual, error["code"]) == (status, code)
-        assert error["message"] and error["correlation_id"]
+        details = {"errors"} if field is not None else set()
+        assert set(error) == {"code", "message", "correlation_id"} | details
+        for key in ("message", "correlation_id"):
+            assert isinstance(error[key], str) and error[key].strip()
+        if field is not None:
+            assert error["errors"] == [{
+                "in": "body" if field.startswith("/") else "header",
+                "field": field,
+                "message": error["message"],
+            }]
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (0,)
+
+
+def test_runtime_migrations_on_empty_database(tmp_path):
+    db = tmp_path / "empty.sqlite"
+    with closing(sqlite3.connect(db)) as conn:
+        assert get_applied_migrations(conn) == []
+
+    with running(db) as port:
+        with closing(sqlite3.connect(db)) as conn:
+            assert "001_api_bookings.sql" in get_applied_migrations(conn)
+            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (0,)
+        assert request(port)[0] == 201
+
+    assert apply_migrations_to_path(db, migrations_dir=API_MIGRATIONS_DIR) == []
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
 
 
 def test_contract_routes_and_response_fields(tmp_path):
@@ -111,12 +171,17 @@ def test_denial_snapshot_and_rollback(tmp_path):
     denied = {**BODY, "space_id": "LAB-01"}
     with running(db) as port:
         first = request(port, body=denied)
-        assert first[0] == 403 and request(port, body=denied) == first
+        assert first[0] == 403 and first[1]["code"] == "ACCESS_DENIED"
+        assert request(port, body=denied) == first
         with sqlite3.connect(db) as conn:
             conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON api_bookings
                             BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
         headers = {**HEADERS, "Idempotency-Key": "retry"}
-        assert request(port, headers=headers)[0] == 500
+        status, error = request(port, headers=headers)
+        assert status == 500
+        assert set(error) == {"code", "message", "correlation_id"}
+        assert error["code"] == "INTERNAL_ERROR"
+        assert "write failed" not in error["message"]
         with sqlite3.connect(db) as conn:
             assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
             conn.execute("DROP TRIGGER fail_snapshot")
