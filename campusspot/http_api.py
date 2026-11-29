@@ -11,6 +11,7 @@ from .api.errors import (
     extract_gateway_context, invalid_field, map_exception_to_error, validate_idempotency_key,
 )
 from .job_api import BookingAPI
+from .storage import apply_migrations_to_path
 
 
 def unique_object(pairs):
@@ -92,6 +93,7 @@ def main():
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_cert_chain(args.cert, args.key)
+    apply_migrations_to_path(args.db)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         server.api = BookingAPI(args.db)

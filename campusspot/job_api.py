@@ -8,7 +8,7 @@ from .api.errors import (
     ExternalScheduleTimeoutError, ExternalScheduleUnavailableError, GatewayContextError,
     JobNotFoundError, SpaceNotFoundError, invalid_field, map_tool_result_to_error,
 )
-from .storage import SqliteBookingService, apply_migrations_to_path, compute_payload_hash
+from .storage import SqliteBookingService, compute_payload_hash
 
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 
@@ -54,7 +54,6 @@ def job_body(job):
 
 class BookingAPI:
     def __init__(self, db_path, *, clock=None, schedule=None):
-        apply_migrations_to_path(db_path)
         self.service = SqliteBookingService(db_path, clock or ServerClock(),
                                             schedule=schedule or UnconfiguredSchedule())
         self.store = self.service.repository
