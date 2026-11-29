@@ -119,6 +119,9 @@ class HttpErrorResponse:
             body["errors"] = [item.to_dict() for item in self.errors]
         return body
 
+    def to_status_and_body(self) -> tuple[int, dict[str, Any]]:
+        return self.status_code, self.to_dict()
+
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)
 
@@ -168,6 +171,18 @@ class SpaceNotFoundError(ApiError):
     status_code = 404
     code = "SPACE_NOT_FOUND"
     default_message = "Помещение не найдено."
+
+
+class RouteNotFoundError(ApiError):
+    status_code = 404
+    code = "NOT_FOUND"
+    default_message = "Операция не найдена."
+
+
+class MethodNotAllowedError(ApiError):
+    status_code = 405
+    code = "METHOD_NOT_ALLOWED"
+    default_message = "HTTP-метод не поддерживается."
 
 
 class IdempotencyInProgressError(ApiError):
@@ -312,6 +327,18 @@ def reject_forbidden_body_fields(payload: Mapping[str, Any]) -> None:
     raise RequestValidationProblem(
         "Тело запроса содержит недопустимые поля.",
         errors=field_errors,
+    )
+
+
+def invalid_field(
+    field: str,
+    location: FieldLocation = "body",
+    message: str = "Недопустимое значение поля.",
+) -> RequestValidationProblem:
+    """Создаёт 400 VALIDATION_ERROR с указанием одного проблемного поля."""
+    return RequestValidationProblem(
+        message,
+        errors=(FieldError(location, field, message),),
     )
 
 
@@ -495,3 +522,28 @@ def map_exception_to_error(
         message="Не удалось обработать запрос.",
         correlation_id=cid,
     )
+
+
+def write_http_error(
+    handler: Any,
+    exc: BaseException,
+    *,
+    correlation_id: str | None = None,
+    default_in: FieldLocation = "body",
+) -> HttpErrorResponse:
+    """Преобразует исключение в Error и отправляет ответ через BaseHTTPRequestHandler."""
+    err = map_exception_to_error(
+        exc,
+        correlation_id=correlation_id,
+        default_in=default_in,
+    )
+    if err.status_code >= 500 and hasattr(handler, "log_error"):
+        handler.log_error("request failed: %s", err.correlation_id)
+    payload = json.dumps(err.to_dict(), ensure_ascii=True, sort_keys=True).encode("utf-8")
+    handler.send_response(err.status_code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.end_headers()
+    handler.wfile.write(payload)
+    return err
