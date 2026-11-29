@@ -30,6 +30,25 @@ class FixedClock:
         return self._current
 
 
+class ScheduleUnavailableError(RuntimeError):
+    code = "EXTERNAL_SCHEDULE_UNAVAILABLE"
+
+
+class FlakyScheduleSource:
+    """Падает с временной ошибкой 503 на первом вызове и возвращает пустое расписание далее."""
+
+    def __init__(self, fail_times: int = 1) -> None:
+        self._remaining_failures = fail_times
+        self.calls = 0
+
+    def get_slots_for_space(self, space_id: str):
+        self.calls += 1
+        if self._remaining_failures > 0:
+            self._remaining_failures -= 1
+            raise ScheduleUnavailableError("Сервис расписания временно недоступен")
+        return []
+
+
 def dt(hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 11, 26, hour, minute, tzinfo=TZ_YEKAT)
 
@@ -53,6 +72,29 @@ def make_fields(
         "start_time": start_time or dt(14, 0),
         "end_time": end_time or dt(16, 0),
     }
+
+
+def build_job_http_response(job: Job) -> tuple[int, dict[str, object]]:
+    if job.status == "CONFIRMED":
+        return (
+            201,
+            {
+                "job_id": job.job_id,
+                "space_id": job.params.space_id,
+                "start_time": job.params.start_time.isoformat(),
+                "end_time": job.params.end_time.isoformat(),
+                "status": job.status,
+            },
+        )
+    last_code = job.history[-1].error_code if job.history else "INTERNAL_ERROR"
+    return (
+        409,
+        {
+            "code": last_code,
+            "message": "Операция отклонена",
+            "job_id": job.job_id,
+        },
+    )
 
 
 class SqliteStorageTests(unittest.TestCase):
@@ -117,6 +159,27 @@ class SqliteStorageTests(unittest.TestCase):
 
         upcoming = restarted_repo.list_upcoming_by_user("user-1", dt(12, 0))
         self.assertEqual([job.job_id for job in upcoming], ["job-restart-1"])
+
+    def test_get_for_user_enforces_owner_and_reads_space_catalog(self) -> None:
+        repo = SqliteJobRepository(self.db_path)
+        space = repo.get_space("CW-10")
+        self.assertIsNotNone(space)
+        assert space is not None
+        self.assertEqual(space.category, "coworking")
+
+        service = SqliteBookingService(self.db_path, self.clock)
+        service.create(make_fields(job_id="job-owned-1", user_id="user-1", space_id=space.space_id))
+
+        restarted = SqliteJobRepository(self.db_path)
+        owned = restarted.get_for_user("job-owned-1", "user-1")
+        self.assertIsNotNone(owned)
+        assert owned is not None
+        self.assertEqual(owned.status, "CONFIRMED")
+        self.assertEqual(len(owned.history), 3)
+
+        # Чужой пользователь и несуществующий id дают одинаковый None (-> 404 JOB_NOT_FOUND)
+        self.assertIsNone(restarted.get_for_user("job-owned-1", "user-2"))
+        self.assertIsNone(restarted.get_for_user("job-missing", "user-1"))
 
     def test_cancelled_job_failure_details_survive_restart(self) -> None:
         service = SqliteBookingService(self.db_path, self.clock)
@@ -266,6 +329,204 @@ class SqliteStorageTests(unittest.TestCase):
             ]
         )
         self.assertEqual(db_statuses, ["CANCELLED", "CONFIRMED"])
+
+    def test_create_idempotent_parallel_retries_run_once_and_replay_after_restart(self) -> None:
+        payload = {"space_id": "CW-10", "start_time": dt(14, 0), "end_time": dt(16, 0)}
+        payload_hash = compute_payload_hash("create_job", payload)
+        first_entered = threading.Event()
+        second_started = threading.Event()
+        action_calls = 0
+        calls_lock = threading.Lock()
+        results: dict[str, tuple[IdempotencyRecord, bool]] = {}
+        errors: dict[str, BaseException] = {}
+
+        def run_first() -> None:
+            nonlocal action_calls
+            try:
+                service = SqliteBookingService(self.db_path, self.clock)
+
+                def traced_build(job: Job) -> tuple[int, dict[str, object]]:
+                    nonlocal action_calls
+                    with calls_lock:
+                        action_calls += 1
+                    first_entered.set()
+                    second_started.wait(timeout=5)
+                    # Даём второму потоку выйти на ожидание BEGIN IMMEDIATE до коммита
+                    time.sleep(0.05)
+                    return build_job_http_response(job)
+
+                results["first"] = service.create_idempotent(
+                    user_id="user-1",
+                    idempotency_key="req-parallel-1",
+                    fields=make_fields(job_id="job-par-1"),
+                    payload_hash=payload_hash,
+                    build_response=traced_build,
+                )
+            except BaseException as exc:
+                errors["first"] = exc
+                first_entered.set()
+
+        def run_second() -> None:
+            nonlocal action_calls
+            try:
+                service = SqliteBookingService(self.db_path, self.clock)
+
+                def should_not_run(job: Job) -> tuple[int, dict[str, object]]:
+                    nonlocal action_calls
+                    with calls_lock:
+                        action_calls += 1
+                    return build_job_http_response(job)
+
+                second_started.set()
+                results["second"] = service.create_idempotent(
+                    user_id="user-1",
+                    idempotency_key="req-parallel-1",
+                    fields=make_fields(job_id="job-par-2"),
+                    payload_hash=payload_hash,
+                    build_response=should_not_run,
+                )
+            except BaseException as exc:
+                errors["second"] = exc
+
+        t1 = threading.Thread(target=run_first, daemon=True)
+        t2 = threading.Thread(target=run_second, daemon=True)
+        t1.start()
+        self.assertTrue(first_entered.wait(timeout=5), "Первый поток не вошёл в транзакцию")
+        t2.start()
+
+        deadline = time.monotonic() + 10.0
+        for thread in (t1, t2):
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if t1.is_alive() or t2.is_alive():
+            self.fail("Параллельный тест идемпотентности не завершился за 10 секунд")
+
+        self.assertEqual(errors, {})
+        self.assertEqual(action_calls, 1)
+
+        rec1, replayed1 = results["first"]
+        rec2, replayed2 = results["second"]
+        self.assertEqual((replayed1, replayed2), (False, True))
+        self.assertEqual(rec1.job_id, "job-par-1")
+        self.assertEqual(rec2.job_id, "job-par-1")
+        self.assertEqual(rec1.response_status, 201)
+        self.assertEqual(rec2.response_body, rec1.response_body)
+
+        # После перезапуска (новый сервис) повтор возвращает тот же ответ и не запускает проверки
+        restarted_service = SqliteBookingService(self.db_path, self.clock)
+        rec3, replayed3 = restarted_service.create_idempotent(
+            user_id="user-1",
+            idempotency_key="req-parallel-1",
+            fields=make_fields(job_id="job-par-3"),
+            payload_hash=payload_hash,
+            build_response=build_job_http_response,
+        )
+        self.assertTrue(replayed3)
+        self.assertEqual(rec3.job_id, "job-par-1")
+        self.assertEqual(rec3.response_body, rec1.response_body)
+
+        # Вторая заявка job-par-2 не создавалась
+        self.assertIsNone(SqliteJobRepository(self.db_path).get("job-par-2"))
+
+    def test_create_idempotent_rolls_back_job_when_idempotency_write_fails(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                """
+                CREATE TRIGGER fail_idempotency_insert
+                BEFORE INSERT ON idempotency_keys
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated idempotency write failure');
+                END
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        payload_hash = compute_payload_hash(
+            "create_job", {"space_id": "CW-10", "start_time": dt(14, 0), "end_time": dt(16, 0)}
+        )
+        service = SqliteBookingService(self.db_path, self.clock)
+        with self.assertRaisesRegex(
+            sqlite3.IntegrityError, "simulated idempotency write failure"
+        ):
+            service.create_idempotent(
+                user_id="user-1",
+                idempotency_key="req-rb-1",
+                fields=make_fields(job_id="job-rb-1"),
+                payload_hash=payload_hash,
+                build_response=build_job_http_response,
+            )
+
+        # Откатились и Job, и история, и ключ идемпотентности
+        repo = SqliteJobRepository(self.db_path)
+        self.assertIsNone(repo.get("job-rb-1"))
+        self.assertIsNone(repo.get_idempotency_record("user-1", "req-rb-1"))
+
+        # Снимаем триггер: повтор с тем же ключом подтверждает бронь (не даёт 409 SPACE_UNAVAILABLE)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute("DROP TRIGGER fail_idempotency_insert")
+            conn.commit()
+        finally:
+            conn.close()
+
+        rec, replayed = service.create_idempotent(
+            user_id="user-1",
+            idempotency_key="req-rb-1",
+            fields=make_fields(job_id="job-rb-2"),
+            payload_hash=payload_hash,
+            build_response=build_job_http_response,
+        )
+        self.assertFalse(replayed)
+        self.assertEqual(rec.response_status, 201)
+        self.assertEqual(rec.job_id, "job-rb-2")
+
+    def test_create_idempotent_leaves_key_available_after_transient_schedule_503(self) -> None:
+        schedule = FlakyScheduleSource(fail_times=1)
+        service = SqliteBookingService(self.db_path, self.clock, schedule=schedule)
+        payload = {"space_id": "ROOM-204", "start_time": dt(14, 0), "end_time": dt(16, 0)}
+        payload_hash = compute_payload_hash("create_job", payload)
+        fields = make_fields(
+            job_id="job-503-1",
+            user_id="teacher-1",
+            role="teacher",
+            space_id="ROOM-204",
+            space_category="classroom",
+        )
+
+        # Первая попытка падает на внешнем расписании (503) -> транзакция откатывается
+        with self.assertRaises(ScheduleUnavailableError):
+            service.create_idempotent(
+                user_id="teacher-1",
+                idempotency_key="req-503",
+                fields=fields,
+                payload_hash=payload_hash,
+                build_response=build_job_http_response,
+            )
+
+        self.assertIsNone(
+            SqliteJobRepository(self.db_path).get_idempotency_record("teacher-1", "req-503")
+        )
+
+        # Повтор с тем же Idempotency-Key после восстановления расписания успешно подтверждает бронь
+        rec, replayed = service.create_idempotent(
+            user_id="teacher-1",
+            idempotency_key="req-503",
+            fields=make_fields(
+                job_id="job-503-2",
+                user_id="teacher-1",
+                role="teacher",
+                space_id="ROOM-204",
+                space_category="classroom",
+            ),
+            payload_hash=payload_hash,
+            build_response=build_job_http_response,
+        )
+        self.assertFalse(replayed)
+        self.assertEqual(rec.response_status, 201)
+        self.assertEqual(rec.job_id, "job-503-2")
+        self.assertEqual(schedule.calls, 2)
 
     def test_idempotency_keys_persist_across_restart_and_reject_payload_mismatch(self) -> None:
         payload_1 = {
