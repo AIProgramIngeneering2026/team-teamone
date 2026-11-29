@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Protocol, cast
 
 from ..access_rights import AccessRightsTool
@@ -177,6 +178,7 @@ class SqliteJobRepository:
     ) -> None:
         self._db_path = Path(db_path)
         self._required_checks = tuple(required_checks)
+        self._local = threading.local()
 
     @property
     def db_path(self) -> Path:
@@ -184,6 +186,10 @@ class SqliteJobRepository:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
         conn = sqlite3.connect(str(self._db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
@@ -194,9 +200,40 @@ class SqliteJobRepository:
             conn.close()
 
     @contextmanager
+    def _read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Открывает единый согласованный снимок чтения (BEGIN ... COMMIT)."""
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._local.conn = conn
+            self._local.in_write_tx = False
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                self._local.conn = None
+
+    @contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Открывает транзакцию записи BEGIN IMMEDIATE или присоединяется к уже открытой."""
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            if not getattr(self._local, "in_write_tx", False):
+                raise RuntimeError("Нельзя открыть транзакцию записи внутри транзакции чтения")
+            yield active
+            return
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._local.conn = conn
+            self._local.in_write_tx = True
             try:
                 yield conn
                 conn.execute("COMMIT")
@@ -204,6 +241,9 @@ class SqliteJobRepository:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+            finally:
+                self._local.conn = None
+                self._local.in_write_tx = False
 
     # --- Работа с каталогом помещений ---
 
@@ -248,8 +288,20 @@ class SqliteJobRepository:
     # --- Работа с Job и историей проверок ---
 
     def get(self, job_id: str) -> Job | None:
-        with self._connect() as conn:
+        """Возвращает заявку и историю проверок из единого снимка чтения."""
+        with self._read_transaction() as conn:
             return self._load_job(conn, job_id)
+
+    def get_for_user(self, job_id: str, user_id: str) -> Job | None:
+        """Возвращает заявку и историю в едином снимке чтения только её владельцу.
+
+        Для отсутствующей и чужой заявки возвращает None (единый 404 JOB_NOT_FOUND).
+        """
+        with self._read_transaction() as conn:
+            job = self._load_job(conn, job_id)
+            if job is None or job.params.user_id != user_id:
+                return None
+            return job
 
     def get_or_create(self, params: ToolParams) -> Job:
         now_key = _now_utc_key()
@@ -297,7 +349,7 @@ class SqliteJobRepository:
     def list_upcoming_by_user(self, user_id: str, now: datetime) -> list[Job]:
         """Возвращает предстоящие подтверждённые брони пользователя по возрастанию start_time (UC-07)."""
         now_key = _utc_key(now)
-        with self._connect() as conn:
+        with self._read_transaction() as conn:
             rows = conn.execute(
                 """
                 SELECT job_id FROM jobs
@@ -466,7 +518,7 @@ class SqliteJobRepository:
                     ),
                 )
 
-        # Обновляем состояние в памяти только после успешного COMMIT в БД
+        # Обновляем состояние в памяти после успешного выполнения записи в транзакции
         job._status = probe._status
         job._history = probe._history
 
@@ -523,6 +575,77 @@ class SqliteJobRepository:
         )
 
     # --- Работа с ключами идемпотентности в БД (ADR-0002) ---
+
+    def execute_idempotent(
+        self,
+        *,
+        user_id: str,
+        idempotency_key: str,
+        operation: str,
+        payload_hash: str,
+        action: Callable[[], tuple[str | None, int, dict[str, Any]]],
+        target_resource_id: str = "",
+    ) -> tuple[IdempotencyRecord, bool]:
+        """Атомарно проверяет Idempotency-Key, выполняет action() и сохраняет снимок ответа.
+
+        Вся цепочка (проверка ключа, создание/переход Job, запись истории проверок и
+        фиксация HTTP-ответа) выполняется в одной транзакции BEGIN IMMEDIATE:
+        - параллельный повтор с тем же ключом ожидает завершения и получает прежний результат
+          без повторного запуска проверок (replayed=True);
+        - повтор с другим payload_hash/operation/resource выбрасывает PayloadMismatch (409);
+        - при исключении внутри action() (например, временный сбой расписания 503) транзакция
+          целиком откатывается, оставляя ключ доступным для повтора.
+        """
+        with self._write_transaction() as conn:
+            existing = self._load_idempotency_record(conn, user_id, idempotency_key)
+            if existing is not None:
+                if (
+                    existing.operation != operation
+                    or existing.target_resource_id != target_resource_id
+                    or existing.payload_hash != payload_hash
+                ):
+                    raise PayloadMismatch(idempotency_key)
+                return existing, True
+
+            job_id, response_status, response_body = action()
+
+            created_at = _now_utc_key()
+            body_json = json.dumps(
+                _to_jsonable(response_body),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            conn.execute(
+                """
+                INSERT INTO idempotency_keys (
+                    user_id, idempotency_key, operation, target_resource_id,
+                    payload_hash, job_id, response_status, response_body_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    idempotency_key,
+                    operation,
+                    target_resource_id,
+                    payload_hash,
+                    job_id,
+                    response_status,
+                    body_json,
+                    created_at,
+                ),
+            )
+            record = IdempotencyRecord(
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+                operation=operation,
+                target_resource_id=target_resource_id,
+                payload_hash=payload_hash,
+                job_id=job_id,
+                response_status=response_status,
+                response_body=json.loads(body_json),
+                created_at=created_at,
+            )
+            return record, False
 
     def get_idempotency_record(
         self,
@@ -657,3 +780,30 @@ class SqliteBookingService:
 
     def create(self, fields: Mapping[str, object]) -> Job:
         return cast(Job, self._dispatcher.create(fields, self._jobs.get_or_create))
+
+    def create_idempotent(
+        self,
+        *,
+        user_id: str,
+        idempotency_key: str,
+        fields: Mapping[str, object],
+        payload_hash: str,
+        build_response: Callable[[Job], tuple[int, dict[str, Any]]],
+        operation: str = "create_job",
+        target_resource_id: str = "",
+    ) -> tuple[IdempotencyRecord, bool]:
+        """Выполняет создание брони и фиксацию снимка HTTP-ответа в одной транзакции SQLite."""
+
+        def _action() -> tuple[str | None, int, dict[str, Any]]:
+            job = self.create(fields)
+            status_code, body = build_response(job)
+            return job.job_id, status_code, body
+
+        return self._jobs.execute_idempotent(
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+            operation=operation,
+            target_resource_id=target_resource_id,
+            payload_hash=payload_hash,
+            action=_action,
+        )
