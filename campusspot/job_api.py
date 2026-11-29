@@ -1,0 +1,105 @@
+"""Application operations for the public booking API."""
+from datetime import datetime, timezone
+import re
+from uuid import uuid4
+
+from .access_rights import AccessRightsTool
+from .api.errors import (
+    ExternalScheduleTimeoutError, ExternalScheduleUnavailableError, GatewayContextError,
+    JobNotFoundError, SpaceNotFoundError, invalid_field, map_tool_result_to_error,
+)
+from .storage import SqliteBookingService, apply_migrations_to_path, compute_payload_hash
+
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
+
+
+class ServerClock:
+    def now(self):
+        return datetime.now(timezone.utc)
+
+
+class UnconfiguredSchedule:
+    def get_slots_for_space(self, space_id):
+        raise ExternalScheduleUnavailableError()
+
+
+def parse_body(body):
+    if not isinstance(body, dict):
+        raise invalid_field("")
+    for name in body:
+        if name not in {"space_id", "start_time", "end_time"}:
+            raise invalid_field("/" + name.replace("~", "~0").replace("/", "~1"))
+    space = body.get("space_id")
+    if not isinstance(space, str) or not space.strip() or len(space) > 128:
+        raise invalid_field("/space_id")
+    parsed = {"space_id": space}
+    for field in ("start_time", "end_time"):
+        value = body.get(field)
+        if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+            raise invalid_field("/" + field)
+        try:
+            parsed[field] = datetime.fromisoformat(value.upper().replace("Z", "+00:00")).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            raise invalid_field("/" + field) from None
+    if parsed["end_time"] <= parsed["start_time"]:
+        raise invalid_field("/end_time")
+    return parsed
+
+
+def job_body(job):
+    return {"job_id": job.job_id, "space_id": job.params.space_id,
+            "start_time": job.params.start_time.isoformat(),
+            "end_time": job.params.end_time.isoformat(), "status": job.status}
+
+
+class BookingAPI:
+    def __init__(self, db_path, *, clock=None, schedule=None):
+        apply_migrations_to_path(db_path)
+        self.service = SqliteBookingService(db_path, clock or ServerClock(),
+                                            schedule=schedule or UnconfiguredSchedule())
+        self.store = self.service.repository
+
+    def create(self, user, role, key, body):
+        fields = parse_body(body)
+        fingerprint = compute_payload_hash("create_job", fields)
+
+        def create_job():
+            space = self.store.get_space(fields["space_id"])
+            if space is None:
+                raise SpaceNotFoundError()
+            try:
+                job = self.service.create(dict(fields, job_id=uuid4().hex, user_id=user,
+                                               role=role, space_category=space.category))
+            except TimeoutError as exc:
+                raise ExternalScheduleTimeoutError() from exc
+            if job.status == "CONFIRMED":
+                return job.job_id, 201, job_body(job)
+            error = map_tool_result_to_error(job.history[-1])
+            return job.job_id, error.status_code, error.to_dict()
+
+        def authorize_replay(record):
+            if record.operation != "create_job":
+                return
+            saved = self.store.get_for_user(record.job_id, user)
+            space = self.store.get_space(saved.params.space_id) if saved else None
+            if space and AccessRightsTool.allows(role, space.category):
+                return
+            if record.response_status == 403 and record.payload_hash == fingerprint:
+                return
+            raise GatewayContextError()
+
+        record, _ = self.store.execute_idempotent(
+            user_id=user, idempotency_key=key, operation="create_job", payload_hash=fingerprint,
+            action=create_job, authorize_replay=authorize_replay,
+        )
+        return record.response_status, record.response_body
+
+    def read(self, user, job_id, *, result=False):
+        job = self.store.get_for_user(job_id, user)
+        if job is None:
+            raise JobNotFoundError()
+        if result:
+            checks = [{"tool": item.tool_name, "passed": item.passed, "code": item.error_code}
+                      for item in job.history]
+            return 200, {"job_id": job_id, "status": job.status, "checks": checks}
+        return 200, job_body(job)
