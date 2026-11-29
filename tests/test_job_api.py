@@ -12,11 +12,11 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from campusspot.api_store import BookingStore, migrate_booking_store
+from campusspot.api.errors import ExternalScheduleUnavailableError
 from campusspot.http_api import BookingHandler
 from campusspot.job_api import BookingAPI
 from campusspot.limit_check import FixedClock
-from campusspot.storage.migrations import get_applied_migrations
+from campusspot.storage.migrations import apply_migrations_to_path, get_applied_migrations
 
 BODY = {"space_id": "CW-10", "start_time": "2030-01-01T09:00:00Z",
         "end_time": "2030-01-01T10:00:00Z"}
@@ -27,9 +27,9 @@ HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
 @contextmanager
 def running(db, *, schedule=None):
     clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
-    migrate_booking_store(db)
+    apply_migrations_to_path(db)
     with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
-        server.api = BookingAPI(BookingStore(db), clock=clock, schedule=schedule)
+        server.api = BookingAPI(db, clock=clock, schedule=schedule)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
@@ -46,7 +46,11 @@ def request(port, method="POST", path="/jobs", body=BODY, headers=HEADERS):
         response = conn.getresponse()
         assert response.headers.get_content_type() == "application/json"
         assert response.getheader("Cache-Control") == "no-store"
-        return response.status, json.loads(response.read())
+        raw = response.read()
+        if method == "HEAD":
+            assert raw == b""
+            return response.status, None
+        return response.status, json.loads(raw)
     finally:
         conn.close()
 
@@ -57,7 +61,7 @@ def test_concurrent_creation_and_replay_after_restart(tmp_path):
         a, b = pool.map(request, [first, second])
         assert a == b and a[0] == 201
         with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
     with running(db) as port:
         job = "/jobs/" + a[1]["job_id"]
         assert request(port, "GET", job) == (200, a[1])
@@ -70,7 +74,7 @@ def test_concurrent_creation_and_replay_after_restart(tmp_path):
         status, error = request(port, body={**BODY, "space_id": "CW-11"})
         assert (status, error["code"]) == (409, "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH")
         with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute("SELECT job_id FROM api_bookings").fetchall() == [(a[1]["job_id"],)]
+            assert conn.execute("SELECT job_id FROM jobs").fetchall() == [(a[1]["job_id"],)]
 
 
 def test_job_status_and_result_are_private(tmp_path):
@@ -120,13 +124,13 @@ def test_error_contract(tmp_path, changes, headers, status, code, field):
         for key in ("message", "correlation_id"):
             assert isinstance(error[key], str) and error[key].strip()
         if field is not None:
-            assert error["errors"] == [{
-                "in": "body" if field.startswith("/") else "header",
-                "field": field,
-                "message": error["message"],
-            }]
+            detail, = error["errors"]
+            assert set(detail) == {"in", "field", "message"}
+            assert detail["in"] == ("body" if field.startswith("/") else "header")
+            assert detail["field"] == field
+            assert isinstance(detail["message"], str) and detail["message"].strip()
             with closing(sqlite3.connect(db)) as conn:
-                assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (0,)
+                assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
 
 
 def test_runtime_migrations_on_empty_database(tmp_path):
@@ -136,13 +140,13 @@ def test_runtime_migrations_on_empty_database(tmp_path):
 
     with running(db) as port:
         with closing(sqlite3.connect(db)) as conn:
-            assert "001_api_bookings.sql" in get_applied_migrations(conn)
-            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (0,)
+            assert "001_initial_schema.sql" in get_applied_migrations(conn)
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
         assert request(port)[0] == 201
 
-    assert migrate_booking_store(db) == []
+    assert apply_migrations_to_path(db) == []
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
 
 
 def test_contract_routes_and_response_fields(tmp_path):
@@ -175,7 +179,7 @@ def test_denial_snapshot_and_rollback(tmp_path):
         assert first[0] == 403 and first[1]["code"] == "ACCESS_DENIED"
         assert request(port, body=denied) == first
         with closing(sqlite3.connect(db)) as conn, conn:
-            conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON api_bookings
+            conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON idempotency_keys
                             BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
         headers = {**HEADERS, "Idempotency-Key": "retry"}
         status, error = request(port, headers=headers)
@@ -184,7 +188,7 @@ def test_denial_snapshot_and_rollback(tmp_path):
         assert error["code"] == "INTERNAL_ERROR"
         assert error["message"] == "Не удалось обработать запрос."
         with closing(sqlite3.connect(db)) as conn, conn:
-            assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
+            assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (1,)
             conn.execute("DROP TRIGGER fail_snapshot")
         assert request(port, headers=headers)[0] == 201
 
@@ -197,15 +201,48 @@ def test_runtime_creation_contract_matches_design():
     assert profile["paths"]["/jobs"]["post"] == design["paths"]["/jobs"]["post"]
 
 
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CUSTOM"])
+def test_unsupported_method(tmp_path, method):
+    with running(tmp_path / "db") as port:
+        status, body = request(port, method, "/jobs/example")
+        assert status == 404
+        if method != "HEAD":
+            assert body["code"] == "NOT_FOUND" and body["correlation_id"]
+
+
+def test_schedule_timeout_retry_and_role_change(tmp_path):
+    class Schedule:
+        calls = 0
+
+        def get_slots_for_space(self, space_id):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError()
+            return []
+
+    body = {**BODY, "space_id": "ROOM-301"}
+    teacher = {**HEADERS, "X-User-Role": "teacher"}
+    with running(tmp_path / "db", schedule=Schedule()) as port:
+        status, error = request(port, body=body, headers=teacher)
+        assert (status, error["code"]) == (503, "EXTERNAL_SCHEDULE_TIMEOUT")
+        assert request(port, body=body, headers=teacher)[0] == 201
+        for replay in (body, BODY):
+            status, error = request(port, body=replay)
+            assert (status, error["code"]) == (403, "ACCESS_DENIED")
+
+
 def test_retry_with_same_key_after_schedule_unavailable(tmp_path):
     schedule = Mock()
-    schedule.get_slots_for_space.side_effect = [TimeoutError("schedule temporarily unavailable"), []]
+    schedule.get_slots_for_space.side_effect = [ExternalScheduleUnavailableError(), []]
     body = {**BODY, "space_id": "ROOM-301"}
     headers = {**HEADERS, "X-User-Role": "teacher"}
+    db = tmp_path / "db"
 
-    with running(tmp_path / "db", schedule=schedule) as port:
+    with running(db, schedule=schedule) as port:
         status, error = request(port, body=body, headers=headers)
         assert (status, error["code"]) == (503, "EXTERNAL_SCHEDULE_UNAVAILABLE")
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone() == (0,)
 
         result = request(port, body=body, headers=headers)
         assert result[0] == 201
@@ -218,11 +255,11 @@ def test_retry_with_same_key_after_schedule_unavailable(tmp_path):
 def test_runtime_migrations_reject_conflicting_schema(tmp_path):
     db = tmp_path / "conflict.sqlite"
     with closing(sqlite3.connect(db)) as conn, conn:
-        conn.execute("CREATE TABLE api_bookings (legacy_column TEXT)")
+        conn.execute("CREATE TABLE jobs (legacy_column TEXT)")
 
-    with pytest.raises(sqlite3.OperationalError, match="table api_bookings already exists"):
-        migrate_booking_store(db)
+    with pytest.raises(sqlite3.OperationalError, match="table jobs already exists"):
+        apply_migrations_to_path(db)
 
     with closing(sqlite3.connect(db)) as conn:
         assert get_applied_migrations(conn) == []
-        assert [row[1] for row in conn.execute("PRAGMA table_info(api_bookings)")] == ["legacy_column"]
+        assert [row[1] for row in conn.execute("PRAGMA table_info(jobs)")] == ["legacy_column"]

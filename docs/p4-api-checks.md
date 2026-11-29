@@ -21,8 +21,8 @@ HTTP-тесты запускают локальный сервер с време
 
 Команда запуска всего набора и установка зависимостей описаны в [README](../README.md#запуск-тестов).
 
-[ownership]: ../tests/test_job_api.py#L76
-[validation]: ../tests/test_job_api.py#L113
-[access-denial]: ../tests/test_job_api.py#L170
-[replay]: ../tests/test_job_api.py#L54
-[schedule]: ../tests/test_job_api.py#L88
+[ownership]: ../tests/test_job_api.py#L80
+[validation]: ../tests/test_job_api.py#L117
+[access-denial]: ../tests/test_job_api.py#L174
+[replay]: ../tests/test_job_api.py#L58
+[schedule]: ../tests/test_job_api.py#L92
