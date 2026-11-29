@@ -1,13 +1,13 @@
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 
 from campusspot.dispatcher import PayloadMismatch
-from campusspot.job import InvalidStateTransition
+from campusspot.job import InvalidStateTransition, Job
 from campusspot.storage import (
     IdempotencyRecord,
     SqliteBookingService,
@@ -154,13 +154,15 @@ class SqliteStorageTests(unittest.TestCase):
         job = repo.get_or_create(params)
         self.assertEqual(job.status, "REQUESTED")
 
-        # Имитируем сбой при записи истории ПОСЛЕ успешного UPDATE jobs в той же транзакции
+        # Сбой на второй записи истории (seq = 1): к этому моменту UPDATE jobs и вставка seq = 0
+        # уже выполнены внутри транзакции и обязаны откатиться целиком.
         conn = sqlite3.connect(str(self.db_path))
         try:
             conn.execute(
                 """
                 CREATE TRIGGER fail_history_insert
                 BEFORE INSERT ON job_check_history
+                WHEN NEW.seq = 1
                 BEGIN
                     SELECT RAISE(ABORT, 'simulated history write failure');
                 END
@@ -175,10 +177,12 @@ class SqliteStorageTests(unittest.TestCase):
             ToolResult(True, "limit_check"),
             ToolResult(True, "conflict_check"),
         )
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaisesRegex(
+            sqlite3.IntegrityError, "simulated history write failure"
+        ):
             job.transition("CONFIRMED", checks=valid_checks)
 
-        # Проверяем, что откат вернул и статус в БД, и историю в исходное состояние
+        # Проверяем, что откат вернул и статус в БД, и всю историю (включая seq = 0)
         self.assertEqual(job.status, "REQUESTED")
         reloaded = SqliteJobRepository(self.db_path).get("job-atomic-1")
         assert reloaded is not None
@@ -186,26 +190,66 @@ class SqliteStorageTests(unittest.TestCase):
         self.assertEqual(reloaded.history, ())
 
     def test_concurrent_overlapping_requests_confirm_only_one_booking(self) -> None:
-        barrier = threading.Barrier(2)
+        after_conflict_check = threading.Barrier(2)
+        results: dict[str, Job] = {}
+        errors: dict[str, BaseException] = {}
 
-        def run_booking(job_id: str, user_id: str, start: datetime, end: datetime):
-            service = SqliteBookingService(self.db_path, self.clock)
-            barrier.wait(timeout=5)
-            return service.create(
-                make_fields(
-                    job_id=job_id,
-                    user_id=user_id,
-                    space_id="CW-10",
-                    start_time=start,
-                    end_time=end,
+        def run_booking(
+            slot_key: str,
+            job_id: str,
+            user_id: str,
+            start: datetime,
+            end: datetime,
+        ) -> None:
+            try:
+                service = SqliteBookingService(self.db_path, self.clock)
+                original_get_bookings = service.repository.get_bookings_for_space
+
+                def synced_get_bookings(space_id: str):
+                    bookings = original_get_bookings(space_id)
+                    # Оба потока завершают чтение в ConflictCheckTool, видя свободный слот,
+                    # и одновременно выходят на границу атомарной записи CONFIRMED.
+                    after_conflict_check.wait(timeout=5)
+                    return bookings
+
+                service.repository.get_bookings_for_space = synced_get_bookings  # type: ignore[method-assign]
+                results[slot_key] = service.create(
+                    make_fields(
+                        job_id=job_id,
+                        user_id=user_id,
+                        space_id="CW-10",
+                        start_time=start,
+                        end_time=end,
+                    )
                 )
-            )
+            except BaseException as exc:
+                errors[slot_key] = exc
+                after_conflict_check.abort()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(run_booking, "job-race-1", "user-1", dt(14, 0), dt(16, 0))
-            f2 = pool.submit(run_booking, "job-race-2", "user-2", dt(15, 0), dt(17, 0))
-            first = f1.result(timeout=10)
-            second = f2.result(timeout=10)
+        t1 = threading.Thread(
+            target=run_booking,
+            args=("first", "job-race-1", "user-1", dt(14, 0), dt(16, 0)),
+            daemon=True,
+        )
+        t2 = threading.Thread(
+            target=run_booking,
+            args=("second", "job-race-2", "user-2", dt(15, 0), dt(17, 0)),
+            daemon=True,
+        )
+        t1.start()
+        t2.start()
+
+        deadline = time.monotonic() + 10.0
+        for thread in (t1, t2):
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+        if t1.is_alive() or t2.is_alive():
+            after_conflict_check.abort()
+            self.fail("Конкурентный тест бронирования не завершился за 10 секунд")
+
+        self.assertEqual(errors, {})
+        first = results["first"]
+        second = results["second"]
 
         statuses = sorted([first.status, second.status])
         self.assertEqual(statuses, ["CANCELLED", "CONFIRMED"])
