@@ -6,7 +6,7 @@ import re
 import ssl
 from urllib.parse import urlsplit
 
-from .api_store import BookingStore
+from .api_store import BookingStore, migrate_booking_store
 from .job_api import ApiError, BookingAPI, ROLES, invalid
 from .registry import UnknownOperation
 
@@ -91,6 +91,7 @@ def main():
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_cert_chain(args.cert, args.key)
+    migrate_booking_store(args.db)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         server.api = BookingAPI(BookingStore(args.db))

@@ -12,11 +12,11 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from campusspot.api_store import API_MIGRATIONS_DIR, BookingStore
+from campusspot.api_store import BookingStore, migrate_booking_store
 from campusspot.http_api import BookingHandler
 from campusspot.job_api import BookingAPI
 from campusspot.limit_check import FixedClock
-from campusspot.storage.migrations import apply_migrations_to_path, get_applied_migrations
+from campusspot.storage.migrations import get_applied_migrations
 
 BODY = {"space_id": "CW-10", "start_time": "2030-01-01T09:00:00Z",
         "end_time": "2030-01-01T10:00:00Z"}
@@ -27,6 +27,7 @@ HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
 @contextmanager
 def running(db, *, schedule=None):
     clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
+    migrate_booking_store(db)
     with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
         server.api = BookingAPI(BookingStore(db), clock=clock, schedule=schedule)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
@@ -55,7 +56,7 @@ def test_concurrent_creation_and_replay_after_restart(tmp_path):
     with running(db) as first, running(db) as second, ThreadPoolExecutor(2) as pool:
         a, b = pool.map(request, [first, second])
         assert a == b and a[0] == 201
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn:
             assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
     with running(db) as port:
         job = "/jobs/" + a[1]["job_id"]
@@ -139,7 +140,7 @@ def test_runtime_migrations_on_empty_database(tmp_path):
             assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (0,)
         assert request(port)[0] == 201
 
-    assert apply_migrations_to_path(db, migrations_dir=API_MIGRATIONS_DIR) == []
+    assert migrate_booking_store(db) == []
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
 
@@ -173,7 +174,7 @@ def test_denial_snapshot_and_rollback(tmp_path):
         first = request(port, body=denied)
         assert first[0] == 403 and first[1]["code"] == "ACCESS_DENIED"
         assert request(port, body=denied) == first
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute("""CREATE TRIGGER fail_snapshot BEFORE INSERT ON api_bookings
                             BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
         headers = {**HEADERS, "Idempotency-Key": "retry"}
@@ -181,8 +182,8 @@ def test_denial_snapshot_and_rollback(tmp_path):
         assert status == 500
         assert set(error) == {"code", "message", "correlation_id"}
         assert error["code"] == "INTERNAL_ERROR"
-        assert "write failed" not in error["message"]
-        with sqlite3.connect(db) as conn:
+        assert error["message"] == "Не удалось обработать запрос."
+        with closing(sqlite3.connect(db)) as conn, conn:
             assert conn.execute("SELECT COUNT(*) FROM api_bookings").fetchone() == (1,)
             conn.execute("DROP TRIGGER fail_snapshot")
         assert request(port, headers=headers)[0] == 201
@@ -194,3 +195,34 @@ def test_runtime_creation_contract_matches_design():
     profile = yaml.safe_load(profile_text.replace("./openapi.yaml#", "#"))
     design = yaml.safe_load((docs / "openapi.yaml").read_text("utf8"))
     assert profile["paths"]["/jobs"]["post"] == design["paths"]["/jobs"]["post"]
+
+
+def test_retry_with_same_key_after_schedule_unavailable(tmp_path):
+    schedule = Mock()
+    schedule.get_slots_for_space.side_effect = [TimeoutError("schedule temporarily unavailable"), []]
+    body = {**BODY, "space_id": "ROOM-301"}
+    headers = {**HEADERS, "X-User-Role": "teacher"}
+
+    with running(tmp_path / "db", schedule=schedule) as port:
+        status, error = request(port, body=body, headers=headers)
+        assert (status, error["code"]) == (503, "EXTERNAL_SCHEDULE_UNAVAILABLE")
+
+        result = request(port, body=body, headers=headers)
+        assert result[0] == 201
+        assert result[1]["status"] == "CONFIRMED"
+        assert request(port, body=body, headers=headers) == result
+
+    assert schedule.get_slots_for_space.call_count == 2
+
+
+def test_runtime_migrations_reject_conflicting_schema(tmp_path):
+    db = tmp_path / "conflict.sqlite"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE api_bookings (legacy_column TEXT)")
+
+    with pytest.raises(sqlite3.OperationalError, match="table api_bookings already exists"):
+        migrate_booking_store(db)
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert get_applied_migrations(conn) == []
+        assert [row[1] for row in conn.execute("PRAGMA table_info(api_bookings)")] == ["legacy_column"]

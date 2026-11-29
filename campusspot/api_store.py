@@ -12,6 +12,10 @@ from .storage.migrations import apply_migrations_to_path
 API_MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations" / "http"
 
 
+def migrate_booking_store(path: str | Path) -> list[str]:
+    return apply_migrations_to_path(path, migrations_dir=API_MIGRATIONS_DIR)
+
+
 class BookingTransaction:
     def __init__(self, connection):
         self.connection = connection
@@ -53,7 +57,6 @@ class BookingTransaction:
 class BookingStore:
     def __init__(self, path):
         self.path = path
-        apply_migrations_to_path(path, migrations_dir=API_MIGRATIONS_DIR)
 
     @contextmanager
     def transaction(self):

@@ -17,10 +17,12 @@ HTTP-тесты запускают локальный сервер с време
 | Н48 — Двойное списание | Повтор возвращает сохранённый ответ. Источник расписания вызывается один раз, а после перезапуска в SQLite остаётся одна запись. | [Вызов расписания][schedule], [повтор после перезапуска][replay] |
 | Н49 — Старый ключ, новое тело | Изменение помещения с тем же ключом даёт `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH`. Первоначальная бронь остаётся единственной записью. | [Повтор с изменённым телом][replay] |
 
+При сбое записи API возвращает `500 INTERNAL_ERROR` без текста SQL-ошибки и трассы. [Тест отката][access-denial].
+
 Команда запуска всего набора и установка зависимостей описаны в [README](../README.md#запуск-тестов).
 
-[ownership]: ../tests/test_job_api.py#L75
-[validation]: ../tests/test_job_api.py#L112
-[access-denial]: ../tests/test_job_api.py#L169
-[replay]: ../tests/test_job_api.py#L53
-[schedule]: ../tests/test_job_api.py#L87
+[ownership]: ../tests/test_job_api.py#L76
+[validation]: ../tests/test_job_api.py#L113
+[access-denial]: ../tests/test_job_api.py#L170
+[replay]: ../tests/test_job_api.py#L54
+[schedule]: ../tests/test_job_api.py#L88

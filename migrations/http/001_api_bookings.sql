@@ -1,5 +1,5 @@
 -- v1: durable createJob results. One user intent can produce only one job.
-CREATE TABLE IF NOT EXISTS api_bookings (
+CREATE TABLE api_bookings (
     job_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     request_key TEXT,
@@ -13,4 +13,4 @@ CREATE TABLE IF NOT EXISTS api_bookings (
     response_body TEXT NOT NULL,
     UNIQUE(user_id, request_key)
 );
-CREATE INDEX IF NOT EXISTS api_bookings_space ON api_bookings(space_id, status);
+CREATE INDEX api_bookings_space ON api_bookings(space_id, status);
