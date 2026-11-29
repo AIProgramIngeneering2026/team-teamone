@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import json
 import sqlite3
 import unittest
@@ -13,16 +14,20 @@ from campusspot.api import (
     GatewayContextError,
     HttpErrorResponse,
     JobNotFoundError,
+    MethodNotAllowedError,
     PayloadTooLargeError,
     RequestValidationProblem,
+    RouteNotFoundError,
     SpaceNotFoundError,
     UnsupportedMediaTypeError,
     extract_gateway_context,
+    invalid_field,
     map_exception_to_error,
     map_tool_result_to_error,
     reject_forbidden_body_fields,
     validate_idempotency_key,
     validate_json_request_meta,
+    write_http_error,
 )
 from campusspot.booking import BOOKING_CHECKS, BookingService
 from campusspot.conflict_check import BookingSlot, ConflictCheckTool, InMemoryBookingSource
@@ -122,7 +127,7 @@ class UnifiedErrorFormatTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(body["code"], "INVALID_STATE_TRANSITION")
 
-        # 4. Закрытое окно явки, AccessDenied, PayloadMismatch, DispatchInProgress, SlotConflict
+        # 4. Закрытое окно явки, AccessDenied, PayloadMismatch, DispatchInProgress, SlotConflict, 404/405
         cases = [
             (CheckInWindowClosed("outside"), 409, "CHECK_IN_WINDOW_CLOSED"),
             (AccessDenied("forbidden"), 403, "ACCESS_DENIED"),
@@ -135,6 +140,8 @@ class UnifiedErrorFormatTests(unittest.TestCase):
             ),
             (JobNotFoundError(), 404, "JOB_NOT_FOUND"),
             (SpaceNotFoundError(), 404, "SPACE_NOT_FOUND"),
+            (RouteNotFoundError(), 404, "NOT_FOUND"),
+            (MethodNotAllowedError(), 405, "METHOD_NOT_ALLOWED"),
         ]
         for exc, expected_status, expected_code in cases:
             with self.subTest(code=expected_code):
@@ -348,3 +355,54 @@ class UnifiedErrorFormatTests(unittest.TestCase):
             errors=(FieldError("query", "end_time", "Параметр передан несколько раз."),),
         )
         self.assertEqual(valid.to_dict()["errors"][0]["field"], "end_time")
+
+        helper_err = map_exception_to_error(invalid_field("space_id"), correlation_id="req-4")
+        helper_body = self._assert_openapi_error_contract(helper_err)
+        self.assertEqual(helper_err.status_code, 400)
+        self.assertEqual(helper_body["errors"][0]["field"], "/space_id")
+
+    def test_write_http_error_sends_json_with_no_store_and_hides_sql(self) -> None:
+        class _FakeHandler:
+            def __init__(self) -> None:
+                self.status = None
+                self.sent_headers: dict[str, str] = {}
+                self.wfile = BytesIO()
+                self.logged: list[tuple] = []
+
+            def send_response(self, code: int) -> None:
+                self.status = code
+
+            def send_header(self, key: str, value: str) -> None:
+                self.sent_headers[key] = value
+
+            def end_headers(self) -> None:
+                pass
+
+            def log_error(self, fmt: str, *args) -> None:
+                self.logged.append((fmt, args))
+
+        for exc, expected_status, expected_code in (
+            (RouteNotFoundError(), 404, "NOT_FOUND"),
+            (MethodNotAllowedError(), 405, "METHOD_NOT_ALLOWED"),
+        ):
+            with self.subTest(code=expected_code):
+                handler = _FakeHandler()
+                write_http_error(handler, exc, correlation_id="req-route")
+                self.assertEqual(handler.status, expected_status)
+                self.assertEqual(handler.sent_headers["Cache-Control"], "no-store")
+                body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(body["code"], expected_code)
+                self.assertEqual(handler.logged, [])
+
+        handler = _FakeHandler()
+        err = write_http_error(
+            handler,
+            sqlite3.OperationalError("SELECT * FROM api_bookings"),
+            correlation_id="req-db-fail",
+        )
+        raw = handler.wfile.getvalue().decode("utf-8")
+        self.assertEqual(handler.status, 500)
+        self.assertEqual(err.to_status_and_body()[0], 500)
+        self.assertNotIn("SELECT", raw)
+        self.assertNotIn("api_bookings", raw)
+        self.assertEqual(len(handler.logged), 1)
