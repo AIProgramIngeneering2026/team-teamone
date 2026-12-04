@@ -71,18 +71,22 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.job.history, (ToolResult(True, "rights"), refusal))
         self.tools["limits"].execute.assert_not_called()
 
-    def test_exception_cancels_and_preserves_cause(self):
+    def test_create_when_second_tool_raises_cancels_and_preserves_history(self):
         class Timeout(Exception):
             code = "EXTERNAL_SCHEDULE_TIMEOUT"
 
         error = Timeout("Расписание недоступно")
         self.tools["conflicts"].execute.side_effect = error
+
         with self.assertRaises(Timeout) as caught:
             self.dispatch()
         self.assertIs(caught.exception, error)
         self.assertEqual(self.job.status, "CANCELLED")
-        self.assertEqual(self.job.history[-1],
-                         ToolResult(False, "conflicts", error.code, str(error)))
+        # История содержит успешную проверку и причину остановки в порядке вызова.
+        self.assertEqual(self.job.history, (
+            ToolResult(True, "rights"),
+            ToolResult(False, "conflicts", error.code, str(error)),
+        ))
         self.tools["limits"].execute.assert_not_called()
 
     def test_unknown_operation_leaves_requested_job_ready_to_retry(self):
@@ -96,7 +100,7 @@ class DispatcherTests(unittest.TestCase):
         self.dispatcher = Dispatcher(self.registry.resolve, self.tools)
         self.assertEqual(self.dispatch().status, "CONFIRMED")
 
-    def test_invalid_input_reports_field_before_creating_job(self):
+    def test_create_with_invalid_fields_rejects_input_before_job_creation(self):
         for field in self.fields:
             with self.subTest(missing=field):
                 data = self.fields.copy()

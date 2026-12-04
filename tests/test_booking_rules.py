@@ -99,7 +99,21 @@ class BookingRuleTests(unittest.TestCase):
         result = self.tool.execute(replace(params, end_time=params.end_time + timedelta(seconds=1)))
         self.assertEqual(result.error_code, "BOOKING_LIMIT_EXCEEDED")
 
-    def test_access_matrix(self):
+    def test_access_rights_with_unknown_role_or_category_returns_denial_details(self):
+        tool = AccessRightsTool()
+        for role, category in (("guest", "coworking"), ("admin", "unknown")):
+            with self.subTest(role=role, category=category):
+                params = replace(PARAMS, role=role, space_category=category)
+
+                result = tool.execute(params)
+
+                # Причина отказа указывает именно на переданные роль и категорию.
+                self.assertFalse(result.passed)
+                self.assertEqual(result.tool_name, "access_rights")
+                self.assertEqual(result.error_code, "ACCESS_DENIED")
+                self.assertEqual(result.details, {"role": role, "space_category": category})
+
+    def test_access_rights_with_known_role_and_category_applies_access_matrix(self):
         tool = AccessRightsTool()
         cases = (
             ("student", "coworking", True),

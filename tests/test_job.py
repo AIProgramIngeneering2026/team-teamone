@@ -91,6 +91,25 @@ class JobTests(unittest.TestCase):
         self.assertEqual(job.params.extra, {"operation": "create"})
         tool.execute.assert_called_once()
 
+    def test_transition_from_terminal_state_rejects_every_target(self):
+        for terminal in ("USED", "CANCELLED", "EXPIRED"):
+            for target in ("REQUESTED", "CONFIRMED", "USED", "CANCELLED", "EXPIRED"):
+                with self.subTest(terminal=terminal, target=target):
+                    # Каждая пара начинает с отдельной подтверждённой брони.
+                    job = Job(PARAMS, required_checks=REQUIRED_CHECKS)
+                    job.transition("CONFIRMED", checks=PASSED)
+                    deadline = START + timedelta(minutes=15)
+                    job.transition(terminal, now=deadline if terminal == "EXPIRED" else START)
+
+                    # Передаём допустимые время и проверки для целевого статуса.
+                    with self.assertRaises(InvalidStateTransition) as caught:
+                        job.transition(target, checks=PASSED,
+                                       now=deadline if target == "EXPIRED" else START)
+
+                    self.assertEqual(caught.exception.code, "INVALID_STATE_TRANSITION")
+                    self.assertEqual(job.status, terminal)
+                    self.assertEqual(job.history, PASSED)
+
     def test_requested_can_only_be_confirmed_or_cancelled(self):
         for status in ("REQUESTED", "USED", "EXPIRED", "UNKNOWN"):
             with self.subTest(status=status):
