@@ -55,6 +55,7 @@ class DispatcherTests(unittest.TestCase):
         return self.dispatcher.create(self.fields, self.new_job)
 
     def test_configured_order_history_and_replay(self):
+        # Повторяем тот же запрос и сверяем журнал вызовов: успешная цепочка должна выполниться один раз.
         self.assertIs(self.dispatch(), self.job)
         self.dispatch()
         self.assertEqual(self.job.status, "CONFIRMED")
@@ -62,6 +63,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual([check.tool_name for check in self.job.history], self.calls)
 
     def test_refusal_cancels_with_original_details_and_stops(self):
+        # Инструмент сообщает о занятом помещении. Причина отказа должна сохраниться, а следующая проверка пропускается.
         refusal = ToolResult(False, "conflicts", "SPACE_UNAVAILABLE", "Занято",
                              {"conflict_type": "booking"})
         self.tools["conflicts"].execute.side_effect = [refusal]
@@ -72,6 +74,7 @@ class DispatcherTests(unittest.TestCase):
         self.tools["limits"].execute.assert_not_called()
 
     def test_create_when_second_tool_raises_cancels_and_preserves_history(self):
+        # Вторая проверка выбрасывает исключение после успеха первой. Проверяем отмену и передачу исходного исключения.
         class Timeout(Exception):
             code = "EXTERNAL_SCHEDULE_TIMEOUT"
 
@@ -90,6 +93,7 @@ class DispatcherTests(unittest.TestCase):
         self.tools["limits"].execute.assert_not_called()
 
     def test_unknown_operation_leaves_requested_job_ready_to_retry(self):
+        # Одно обязательное имя отсутствует в реестре. После исправления конфигурации ту же заявку можно повторить.
         self.dispatcher = Dispatcher(self.registry.resolve, ("rights", "missing"))
         with self.assertRaises(UnknownOperation) as caught:
             self.dispatch()
@@ -101,6 +105,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.dispatch().status, "CONFIRMED")
 
     def test_create_with_invalid_fields_rejects_input_before_job_creation(self):
+        # Сначала по одному удаляем обязательные поля, затем подставляем неверные значения и лишние поля.
         for field in self.fields:
             with self.subTest(missing=field):
                 data = self.fields.copy()
@@ -122,6 +127,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_identifier_length_matches_openapi(self):
+        # Проверяем границу OpenAPI на кириллице: идентификатор из 128 символов допустим, из 129 уже слишком длинный.
         for field in ("job_id", "user_id", "space_id"):
             with self.subTest(field=field):
                 value = "я" * 128
@@ -133,6 +139,7 @@ class DispatcherTests(unittest.TestCase):
         self.new_job.assert_not_called()
 
     def test_interval_uses_instants_and_requires_offset(self):
+        # Разные смещения могут обозначать один момент. Для ненулевого интервала нужны два различных момента с часовым поясом.
         start = self.fields["start_time"]
         same_instant = start.astimezone(timezone(timedelta(hours=5)))
         for end in (same_instant, start.replace(tzinfo=None)):
@@ -143,6 +150,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(creation_params(self.fields | {"end_time": end}).end_time, end)
 
     def test_concurrent_dispatchers_run_one_chain(self):
+        # Пока один диспетчер удерживает заявку внутри проверки, второй пытается запустить ту же цепочку.
         entered, release = Event(), Event()
 
         def wait_for_second_call(params):
@@ -167,10 +175,12 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.job.status, "CONFIRMED")
 
     def test_empty_checks(self):
+        # Без обязательных проверок диспетчер не должен принимать конфигурацию.
         with self.assertRaises(ValueError):
             Dispatcher(self.registry.resolve, [])
 
     def test_wrong_job_id(self):
+        # Подменяем ответ хранилища заявкой с другим идентификатором и проверяем, что инструменты не запускались.
         self.new_job.return_value = Job(creation_params(self.fields | {"job_id": "wrong"}))
         with self.assertRaises(ValidationError) as caught:
             self.dispatch()
@@ -178,6 +188,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_plain_enum_status_is_rejected(self):
+        # Передаём обычный Enum, чтобы проверить требование контракта к строковому статусу заявки.
         class Status(Enum):
             REQUESTED = "REQUESTED"
         self.job.status = Status.REQUESTED
@@ -186,6 +197,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_changed_payload_rejected_before_checks(self):
+        # Повторяем идентификатор с другим помещением для ожидающей и подтверждённой заявки.
         for status in ("REQUESTED", "CONFIRMED"):
             with self.subTest(status=status):
                 self.job.status = status
@@ -196,6 +208,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_completed_replay_skips_registry(self):
+        # Для уже обработанной заявки даже поиск инструмента в реестре означал бы повторный запуск проверок.
         for status in ("CONFIRMED", "CANCELLED", "USED", "EXPIRED"):
             with self.subTest(status=status):
                 self.job.status = status
@@ -205,6 +218,7 @@ class DispatcherTests(unittest.TestCase):
                 resolve.assert_not_called()
 
     def test_tool_exception_uses_registry_name(self):
+        # У инструмента нет собственного имени. При сбое в историю должно попасть имя из реестра.
         error = RuntimeError("offline")
         tool = Mock(spec=["execute"])
         tool.execute.side_effect = error
@@ -215,6 +229,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.job.history[-1].tool_name, "rights")
 
     def test_manual_cancellation_while_tool_is_running(self):
+        # Останавливаем инструмент на событии и отменяем бронь, пока он выполняется в другом потоке.
         entered, release = Event(), Event()
 
         def blocking_check(params):
@@ -238,6 +253,7 @@ class DispatcherTests(unittest.TestCase):
         self.tools["limits"].execute.assert_not_called()
 
     def test_cancellation_between_status_read_and_transition(self):
+        # Имитируем отмену между чтением статуса и записью перехода, когда диспетчер уже получил результат проверок.
         class InvalidStateTransition(ValueError):
             code = "INVALID_STATE_TRANSITION"
 
@@ -251,6 +267,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.job.status, "CANCELLED")
 
     def test_overlapping_jobs_only_one_reserves_slot(self):
+        # Обе заявки проходят предварительную проверку. При записи хранилище должно отдать интервал только одной из них.
         both_checked = Barrier(2)
         write_lock = Lock()
         reservations = []
