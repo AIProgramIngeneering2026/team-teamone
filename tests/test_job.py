@@ -28,6 +28,7 @@ class JobTests(unittest.TestCase):
         self.job = Job(PARAMS, required_checks=REQUIRED_CHECKS)
 
     def test_creation_and_successful_check_in(self):
+        # У новой заявки статус REQUESTED. После обязательных проверок владелец может отметить явку.
         self.assertEqual(self.job.job_id, PARAMS.job_id)
         self.assertEqual(self.job.status, "REQUESTED")
         self.job.transition("CONFIRMED", checks=PASSED)
@@ -36,6 +37,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.history, PASSED)
 
     def test_params_keep_an_immutable_snapshot_of_extra(self):
+        # После создания заявки меняем исходный словарь, включая вложенный список: снимок параметров должен сохраниться.
         source = {
             "operation": "extend",
             "original_start_time": START,
@@ -57,6 +59,7 @@ class JobTests(unittest.TestCase):
             spaces[0]["id"] = "changed through Job"
 
     def test_tool_cannot_change_saved_params_and_break_replay(self):
+        # Инструмент пытается изменить параметры заявки. Повтор того же запроса должен вернуть ранее созданную бронь.
         def attempt_to_mutate(params):
             try:
                 params.extra["source"] = "tool"
@@ -91,7 +94,28 @@ class JobTests(unittest.TestCase):
         self.assertEqual(job.params.extra, {"operation": "create"})
         tool.execute.assert_called_once()
 
+    def test_transition_from_terminal_state_rejects_every_target(self):
+        # Из каждого конечного состояния пробуем перейти во все пять статусов, включая исходный.
+        for terminal in ("USED", "CANCELLED", "EXPIRED"):
+            for target in ("REQUESTED", "CONFIRMED", "USED", "CANCELLED", "EXPIRED"):
+                with self.subTest(terminal=terminal, target=target):
+                    # Каждая пара начинает с отдельной подтверждённой брони.
+                    job = Job(PARAMS, required_checks=REQUIRED_CHECKS)
+                    job.transition("CONFIRMED", checks=PASSED)
+                    deadline = START + timedelta(minutes=15)
+                    job.transition(terminal, now=deadline if terminal == "EXPIRED" else START)
+
+                    # Передаём допустимые время и проверки для целевого статуса.
+                    with self.assertRaises(InvalidStateTransition) as caught:
+                        job.transition(target, checks=PASSED,
+                                       now=deadline if target == "EXPIRED" else START)
+
+                    self.assertEqual(caught.exception.code, "INVALID_STATE_TRANSITION")
+                    self.assertEqual(job.status, terminal)
+                    self.assertEqual(job.history, PASSED)
+
     def test_requested_can_only_be_confirmed_or_cancelled(self):
+        # До подтверждения заявки нельзя отметить явку или истечение срока. Отказ должен сохранить пустую историю.
         for status in ("REQUESTED", "USED", "EXPIRED", "UNKNOWN"):
             with self.subTest(status=status):
                 with self.assertRaises(InvalidStateTransition) as error:
@@ -101,6 +125,7 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(self.job.history, ())
 
     def test_confirmation_requires_all_successful_checks_in_order(self):
+        # Для подтверждения важны три условия: все проверки присутствуют, идут по порядку и завершаются успешно.
         failed = (*PASSED[:-1], ToolResult(False, REQUIRED_CHECKS[-1]))
         for checks in ((), PASSED[:1], tuple(reversed(PASSED)), failed):
             with self.subTest(checks=checks):
@@ -110,6 +135,7 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(self.job.history, ())
 
     def test_late_success_does_not_reopen_user_cancelled_job(self):
+        # Имитируем успешный ответ инструмента, который пришёл после отмены заявки пользователем.
         self.job.cancel(user_id=PARAMS.user_id, role="student")
         with self.assertRaises(InvalidStateTransition):
             self.job.transition("CONFIRMED", checks=PASSED)
@@ -117,6 +143,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.history, ())
 
     def test_failed_checks_stay_in_history_after_late_success_is_rejected(self):
+        # После отказа из-за конфликта позднее подтверждение должно сохранить первоначальную причину отмены.
         details = {"space_id": PARAMS.space_id}
         failure = ToolResult(
             False, "conflict_check", error_code="SPACE_UNAVAILABLE", details=details
@@ -130,6 +157,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.history[-1].details, {"space_id": PARAMS.space_id})
 
     def test_history_keeps_an_immutable_snapshot_of_nested_details(self):
+        # Меняем вложенные данные результата после записи, чтобы проверить независимость сохранённой истории.
         details = {
             "conflict": {"space_id": PARAMS.space_id, "related_job_ids": ["job-2"]},
         }
@@ -146,6 +174,7 @@ class JobTests(unittest.TestCase):
             saved["space_id"] = "changed through history"
 
     def test_owner_or_admin_can_cancel_and_repeat_preserves_history(self):
+        # Проверяем права на отмену и повторный запрос владельца после того, как администратор уже отменил бронь.
         self.job.transition("CONFIRMED", checks=PASSED)
         with self.assertRaises(AccessDenied):
             self.job.cancel(user_id="other", role="student")
@@ -157,6 +186,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.history, PASSED)
 
     def test_check_in_requires_owner_and_open_window(self):
+        # Проверяем чужой идентификатор, момент до начала брони и точную верхнюю границу окна явки.
         self.job.transition("CONFIRMED", checks=PASSED)
         with self.assertRaises(AccessDenied):
             self.job.check_in(START, user_id="other")
@@ -167,6 +197,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.status, "CONFIRMED")
 
     def test_window_ends_at_end_time_for_short_booking(self):
+        # Для пятиминутной брони окно явки закрывается в конце брони, раньше обычных 15 минут.
         params = replace(PARAMS, end_time=START + timedelta(minutes=5))
         job = Job(params, required_checks=REQUIRED_CHECKS)
         job.transition("CONFIRMED", checks=PASSED)
@@ -176,6 +207,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual(job.status, "EXPIRED")
 
     def test_expiry_before_deadline_and_cancelling_terminal_jobs_are_rejected(self):
+        # Сопоставляем моменты до и на границе истечения срока, затем пробуем отменить истёкшую и использованную брони.
         self.job.transition("CONFIRMED", checks=PASSED)
         with self.assertRaises(InvalidStateTransition):
             self.job.transition("EXPIRED", now=START + timedelta(minutes=14))

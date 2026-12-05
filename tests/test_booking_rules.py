@@ -57,6 +57,7 @@ class BookingRuleTests(unittest.TestCase):
         self.tool = LimitCheckTool(FixedClock(NOW), self.jobs)
 
     def test_duration_boundary(self):
+        # Сравниваем предельную длительность в четыре часа с бронью, которая длиннее всего на минуту.
         for minutes, expected in ((240, None), (241, "BOOKING_LIMIT_EXCEEDED")):
             with self.subTest(minutes=minutes):
                 params = replace(PARAMS, end_time=START + timedelta(minutes=minutes))
@@ -65,6 +66,7 @@ class BookingRuleTests(unittest.TestCase):
                 self.assertEqual(result.passed, expected is None)
 
     def test_current_job_is_excluded_and_pending_and_confirmed_jobs_count(self):
+        # Проверяем, какие статусы учитываются в лимите пользователя и исключается ли сама проверяемая заявка.
         self.jobs.get_or_create(PARAMS)
         other = self.jobs.get_or_create(replace(PARAMS, job_id="other"))
         other.transition("CONFIRMED", checks=(ToolResult(True, "limit_check"),))
@@ -79,6 +81,7 @@ class BookingRuleTests(unittest.TestCase):
         self.assertEqual(result.details["max_active_bookings"], 2)
 
     def test_start_must_be_strictly_in_the_future(self):
+        # Проверяем две границы: начало точно сейчас и на секунду раньше. В обоих случаях указываем ошибочное поле.
         for start in (NOW, NOW - timedelta(seconds=1)):
             with self.subTest(start=start):
                 result = self.tool.execute(replace(PARAMS, start_time=start))
@@ -87,6 +90,7 @@ class BookingRuleTests(unittest.TestCase):
                 self.assertEqual(result.details["field"], "start_time")
 
     def test_extension_uses_original_start_and_ignores_active_count(self):
+        # При продлении длительность считается от первоначального начала, даже если у пользователя уже есть другие брони.
         self.jobs.get_or_create(replace(PARAMS, job_id="other-1"))
         self.jobs.get_or_create(replace(PARAMS, job_id="other-2"))
         original = NOW - timedelta(hours=2)
@@ -99,7 +103,23 @@ class BookingRuleTests(unittest.TestCase):
         result = self.tool.execute(replace(params, end_time=params.end_time + timedelta(seconds=1)))
         self.assertEqual(result.error_code, "BOOKING_LIMIT_EXCEEDED")
 
-    def test_access_matrix(self):
+    def test_access_rights_with_unknown_role_or_category_returns_denial_details(self):
+        # Передаём неизвестную роль и неизвестную категорию по отдельности, чтобы проверить обе причины отказа.
+        tool = AccessRightsTool()
+        for role, category in (("guest", "coworking"), ("admin", "unknown")):
+            with self.subTest(role=role, category=category):
+                params = replace(PARAMS, role=role, space_category=category)
+
+                result = tool.execute(params)
+
+                # Причина отказа указывает именно на переданные роль и категорию.
+                self.assertFalse(result.passed)
+                self.assertEqual(result.tool_name, "access_rights")
+                self.assertEqual(result.error_code, "ACCESS_DENIED")
+                self.assertEqual(result.details, {"role": role, "space_category": category})
+
+    def test_access_rights_with_known_role_and_category_applies_access_matrix(self):
+        # Каждая строка задаёт роль, категорию помещения и ожидаемое решение о доступе.
         tool = AccessRightsTool()
         cases = (
             ("student", "coworking", True),
@@ -127,6 +147,7 @@ class BookingServiceTests(unittest.TestCase):
         self.service = BookingService(FixedClock(NOW))
 
     def test_confirmed_job_is_reused_and_releases_space_if_cancelled(self):
+        # Повтор возвращает ту же бронь, а после её отмены другая заявка может занять освободившийся интервал.
         job = self.service.create(fields(PARAMS))
         self.assertEqual(job.status, "CONFIRMED")
         self.assertEqual(
@@ -146,6 +167,7 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual(new_job.status, "CONFIRMED")
 
     def test_concurrent_requests_cannot_confirm_the_same_space(self):
+        # Барьер задерживает обе заявки после чтения свободного интервала, чтобы проверить конфликт именно при записи.
         both_read = Barrier(2)
         get_bookings = InMemoryJobRepository.get_bookings_for_space
 
@@ -171,6 +193,7 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual(cancelled.history[-1].details["conflicting_job_id"], confirmed.job_id)
 
     def test_repeated_local_time_is_compared_by_actual_booking_instants(self):
+        # После перевода часов местное время повторяется. Два одинаковых показания часов здесь означают разные интервалы.
         service = BookingService(FixedClock(FOLD_NOW))
         first = replace(PARAMS, start_time=FOLD_START, end_time=FOLD_END)
         second = replace(
@@ -189,6 +212,7 @@ class BookingServiceTests(unittest.TestCase):
         self.assertIs(later.params.start_time.tzinfo, FOLD_START.tzinfo)
 
     def test_repeated_local_time_is_compared_by_actual_schedule_instants(self):
+        # Занятие стоит в первом из двух повторяющихся часов, а бронь запрашивается во втором.
         schedule = InMemoryScheduleSource([
             ScheduleSlot(PARAMS.space_id, FOLD_START, FOLD_END)
         ])
@@ -205,6 +229,7 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual(result.status, "CONFIRMED")
 
     def test_room_schedule_conflict_retains_details(self):
+        # Занятие и бронь пересекаются в одной аудитории. В истории должен сохраниться источник конфликта.
         params = replace(PARAMS, role="teacher", space_category="classroom")
         schedule = InMemoryScheduleSource([ScheduleSlot(
             space_id=params.space_id,
@@ -217,11 +242,13 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual(job.history[-1].details["conflict_type"], "schedule")
 
     def test_access_denial_stops_before_other_tools(self):
+        # Студент запрашивает лабораторию. По истории проверяем, что цепочка остановилась на проверке прав.
         job = self.service.create(fields(replace(PARAMS, space_category="lab")))
         self.assertEqual(job.status, "CANCELLED")
         self.assertEqual(tuple(result.error_code for result in job.history), ("ACCESS_DENIED",))
 
     def test_bad_input_identifies_field(self):
+        # У интервала одинаковые начало и конец. Ошибка валидации должна указать на поле конца брони.
         fields_with_bad_end = fields(replace(PARAMS, end_time=PARAMS.start_time))
         with self.assertRaises(ValidationError) as error:
             self.service.create(fields_with_bad_end)
@@ -229,6 +256,7 @@ class BookingServiceTests(unittest.TestCase):
         self.assertEqual(error.exception.field, "end_time")
 
     def test_dispatcher_persists_exception_as_cancelled_job(self):
+        # Подставляем инструмент с таймаутом и повторно читаем заявку из хранилища, чтобы проверить сохранённый результат.
         class FailingTool:
             name = "failing"
 
