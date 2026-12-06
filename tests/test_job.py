@@ -156,7 +156,26 @@ class JobTests(unittest.TestCase):
         self.assertEqual(self.job.status, "CANCELLED")
         self.assertEqual(self.job.history, PASSED)
 
-    def test_check_in_requires_owner_and_open_window(self):
+        def test_used_and_expired_require_timezone_aware_now(self):
+        naive_now = datetime(2026, 11, 23, 10, 1)
+
+        for status, now in (
+            ("USED", None),
+            ("USED", naive_now),
+            ("EXPIRED", None),
+            ("EXPIRED", naive_now),
+        ):
+            with self.subTest(status=status, now=now):
+                job = Job(PARAMS, required_checks=REQUIRED_CHECKS)
+                job.transition("CONFIRMED", checks=PASSED)
+
+                with self.assertRaises(ValueError):
+                    job.transition(status, now=now)
+
+                self.assertEqual(job.status, "CONFIRMED")
+                self.assertEqual(job.history, PASSED)
+                    
+            def test_check_in_requires_owner_and_open_window(self):
         self.job.transition("CONFIRMED", checks=PASSED)
         with self.assertRaises(AccessDenied):
             self.job.check_in(START, user_id="other")
