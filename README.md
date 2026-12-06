@@ -144,7 +144,7 @@ python -m campusspot.http_api --db campusspot.sqlite --cert server.pem --key ser
 Из корня репозитория установите зависимости для тестов (Python 3.10+):
 
 ```sh
-python -m pip install pytest PyYAML
+python -m pip install pytest PyYAML coverage
 ```
 
 Одной командой запускаются тесты домена, SQLite, HTTP и OpenAPI:
@@ -156,3 +156,16 @@ python -m pytest -q
 HTTP-тесты запускают сервер на локальном порту и используют временные файлы SQLite.
 Сценарии Н40–Н49 и ссылки на соответствующие тесты собраны в
 [разделе «Наш API против нарушений»](docs/p4-api-checks.md).
+
+### Покрытие тестами
+
+Запустите весь набор с измерением покрытия и выведите отчёт:
+
+```sh
+python -m coverage run -m pytest -q
+python -m coverage report
+```
+
+Отчёт показывает покрытие строк пакета `campusspot` и номера пропущенных строк.
+Общий порог **80%** задан в [`.coveragerc`](.coveragerc) и проверяется в том же
+задании `Tests` в [GitHub Actions](.github/workflows/ci.yml).
