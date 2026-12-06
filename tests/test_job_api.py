@@ -263,3 +263,43 @@ def test_runtime_migrations_reject_conflicting_schema(tmp_path):
     with closing(sqlite3.connect(db)) as conn:
         assert get_applied_migrations(conn) == []
         assert [row[1] for row in conn.execute("PRAGMA table_info(jobs)")] == ["legacy_column"]
+
+
+@pytest.mark.parametrize(
+    "booking_end, expected_status, expected_job_status, expected_error",
+    [
+        pytest.param(
+            "2030-01-01T10:30:00Z", 409, "CANCELLED", "SPACE_UNAVAILABLE",
+            id="overlaps-lesson",
+        ),
+        pytest.param(
+            "2030-01-01T10:00:00Z", 201, "CONFIRMED", None,
+            id="ends-at-lesson-start",
+        ),
+    ],
+)
+def test_classroom_booking_ending_near_lesson_checks_overlap(
+    tmp_path, booking_end, expected_status, expected_job_status, expected_error,
+):
+    from campusspot.conflict_check import InMemoryScheduleSource, ScheduleSlot
+
+    db = tmp_path / "classroom.sqlite"
+    space_id = "ROOM-301"
+    schedule = InMemoryScheduleSource([
+        ScheduleSlot(
+            space_id=space_id,
+            start_time=datetime(2030, 1, 1, 10, tzinfo=timezone.utc),
+            end_time=datetime(2030, 1, 1, 11, tzinfo=timezone.utc),
+        ),
+    ])
+    body = {**BODY, "space_id": space_id, "end_time": booking_end}
+    headers = {**HEADERS, "X-User-Role": "teacher"}
+
+    with running(db, schedule=schedule) as port:
+        status, response = request(port, body=body, headers=headers)
+
+    assert status == expected_status
+    assert response.get("code") == expected_error
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT status FROM jobs WHERE space_id = ?", (space_id,)).fetchall()
+    assert rows == [(expected_job_status,)]
