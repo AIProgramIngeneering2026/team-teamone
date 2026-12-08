@@ -1,0 +1,84 @@
+"""HTTP-адаптер внешнего сервиса учебного расписания для проверки конфликтов (UC-05)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import http.client
+import json
+import socket
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
+
+from .api.errors import ExternalScheduleTimeoutError, ExternalScheduleUnavailableError
+from .conflict_check import ScheduleSlot
+
+
+def _parse_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("Временная метка должна быть строкой")
+    parsed = datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+    if parsed.utcoffset() is None:
+        raise ValueError("Временная метка должна содержать смещение часового пояса")
+    return parsed
+
+
+class HttpScheduleAdapter:
+    """Запрашивает занятые учебные слоты аудитории у внешнего сервиса по HTTP.
+
+    Реализует контракт ScheduleSource; базовый URL подменяется для тестов.
+    """
+
+    def __init__(self, base_url: str, *, timeout_seconds: float = 2.0) -> None:
+        parsed = urlsplit(base_url.strip()) if isinstance(base_url, str) else None
+        if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Передайте корректный HTTP(S) базовый URL сервиса расписания")
+        if timeout_seconds <= 0:
+            raise ValueError("Таймаут должен быть положительным числом")
+        self._base_url = base_url.strip().rstrip("/")
+        self._timeout_seconds = float(timeout_seconds)
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def build_url(self, space_id: str) -> str:
+        encoded = quote(space_id, safe="")
+        return f"{self._base_url}/v1/spaces/{encoded}/schedule"
+
+    def get_slots_for_space(self, space_id: str) -> list[ScheduleSlot]:
+        """Возвращает учебные занятия аудитории из внешнего сервиса расписания."""
+        request = Request(
+            self.build_url(space_id),
+            method="GET",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=self._timeout_seconds) as response:
+                raw_body = response.read()
+        except (TimeoutError, socket.timeout) as exc:
+            raise ExternalScheduleTimeoutError() from exc
+        except HTTPError as exc:
+            raise ExternalScheduleUnavailableError() from exc
+        except URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise ExternalScheduleTimeoutError() from exc
+            raise ExternalScheduleUnavailableError() from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise ExternalScheduleUnavailableError() from exc
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+            raw_slots = payload["slots"]
+            return [
+                ScheduleSlot(
+                    space_id=space_id,
+                    start_time=_parse_timestamp(item["start_time"]),
+                    end_time=_parse_timestamp(item["end_time"]),
+                    title=str(item.get("title", "Учебное занятие")),
+                )
+                for item in raw_slots
+            ]
+        except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+            raise ExternalScheduleUnavailableError() from exc
