@@ -101,13 +101,14 @@ def test_http_schedule_adapter_with_fake_server_parses_slots() -> None:
                 }
             ],
         )
-        adapter = HttpScheduleAdapter(f"{fake.base_url}/")
+        expected_url = fake.base_url
+        adapter = HttpScheduleAdapter(f"{expected_url}/")
 
         # Act
         slots = adapter.get_slots_for_space("ROOM-301")
 
     # Assert
-    assert adapter.base_url == fake.base_url
+    assert adapter.base_url == expected_url
     assert len(slots) == 1
     assert slots[0].space_id == "ROOM-301"
     assert slots[0].start_time == datetime(2026, 12, 14, 10, 0, tzinfo=TZ_YEKAT)
