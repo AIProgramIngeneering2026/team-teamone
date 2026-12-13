@@ -34,6 +34,7 @@ class FakeResponse:
     headers: dict[str, str] | None = None
     delay_seconds: float = 0.0
     drop_connection: bool = False
+    body_delay_seconds: float = 0.0
 
     @classmethod
     def json_ok(
@@ -148,8 +149,8 @@ class FakeScheduleServer:
                 )
                 response = fake._next_response(recorded)
 
-                if response.delay_seconds > 0:
-                    fake._stop_event.wait(response.delay_seconds)
+                if response.delay_seconds > 0 and fake._stop_event.wait(response.delay_seconds):
+                    return
 
                 if response.drop_connection:
                     self.close_connection = True
@@ -172,6 +173,8 @@ class FakeScheduleServer:
                     self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 if self.command != "HEAD" and payload:
+                    if response.body_delay_seconds > 0 and fake._stop_event.wait(response.body_delay_seconds):
+                        return
                     self.wfile.write(payload)
 
             do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _handle

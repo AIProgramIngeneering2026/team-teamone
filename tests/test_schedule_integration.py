@@ -4,6 +4,7 @@ from http.server import ThreadingHTTPServer
 import json
 import sqlite3
 import threading
+from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -38,10 +39,12 @@ class _QuietBookingHandler(BookingHandler):
 
 
 @contextmanager
-def _running_api_server(db_path, *, schedule_url: str | None, clock: FixedClock):
+def _running_api_server(
+    db_path, *, schedule_url: str | None, clock: FixedClock, **schedule_timeouts: float,
+):
     apply_migrations_to_path(db_path)
     server = ThreadingHTTPServer(("127.0.0.1", 0), _QuietBookingHandler)
-    server.api = create_booking_api(db_path, schedule_url=schedule_url, clock=clock)
+    server.api = create_booking_api(db_path, schedule_url=schedule_url, clock=clock, **schedule_timeouts)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -76,19 +79,21 @@ def _http_json(
 
 
 @pytest.mark.parametrize(
-    ("base_url", "timeout"),
+    ("base_url", "timeout", "total_timeout"),
     [
-        ("", 1.0),
-        ("ftp://example.com", 1.0),
-        ("http://127.0.0.1:8080", 0.0),
-        ("http://127.0.0.1:8080", -1.0),
+        ("", 1.0, 3.0),
+        ("ftp://example.com", 1.0, 3.0),
+        ("http://127.0.0.1:8080", 0.0, 3.0),
+        ("http://127.0.0.1:8080", -1.0, 3.0),
+        ("http://127.0.0.1:8080", 1.0, 0.0),
+        ("http://127.0.0.1:8080", 1.0, float("nan")),
     ],
 )
 def test_http_schedule_adapter_with_invalid_config_raises_value_error(
-    base_url: str, timeout: float
+    base_url: str, timeout: float, total_timeout: float,
 ) -> None:
     with pytest.raises(ValueError):
-        HttpScheduleAdapter(base_url, timeout_seconds=timeout)
+        HttpScheduleAdapter(base_url, timeout_seconds=timeout, total_timeout_seconds=total_timeout)
 
 
 def test_http_schedule_adapter_with_fake_server_parses_slots() -> None:
@@ -319,6 +324,55 @@ def test_post_jobs_rejects_schedule_for_a_different_classroom(tmp_path) -> None:
     assert (status, body.get("code")) == (503, "EXTERNAL_SCHEDULE_BAD_RESPONSE")
     assert "job_id" not in body
     assert [request.path for request in fake.requests] == ["/v1/spaces/ROOM-301/schedule"]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    ("attempt_timeout", "total_timeout", "header_delay", "body_delay"),
+    [
+        pytest.param(0.4, 3.0, 2.5, 0.0, id="attempt-times-out-waiting-for-headers"),
+        pytest.param(2.0, 0.55, 0.35, 0.35, id="headers-and-body-exceed-total-budget"),
+    ],
+)
+def test_post_jobs_with_slow_schedule_returns_timeout_without_saving_booking(
+    tmp_path, attempt_timeout, total_timeout, header_delay, body_delay,
+) -> None:
+    db_path = tmp_path / "campusspot.db"
+    clock = FixedClock(datetime(2026, 12, 14, 9, 0, tzinfo=TZ_YEKAT))
+    headers = {
+        "X-User-Id": "teacher-1",
+        "X-User-Role": "teacher",
+        "Idempotency-Key": "schedule-too-slow-1",
+    }
+    booking = {
+        "space_id": "ROOM-301",
+        "start_time": "2026-12-14T12:00:00+05:00",
+        "end_time": "2026-12-14T13:30:00+05:00",
+    }
+
+    with FakeScheduleServer() as fake:
+        fake.set_default_response(FakeResponse(
+            body={"space_id": "ROOM-301", "slots": []},
+            delay_seconds=header_delay,
+            body_delay_seconds=body_delay,
+        ))
+        with _running_api_server(
+            db_path,
+            schedule_url=fake.base_url,
+            clock=clock,
+            schedule_timeout_seconds=attempt_timeout,
+            schedule_total_timeout_seconds=total_timeout,
+        ) as (api_url, _):
+            started = monotonic()
+            status, body = _http_json(api_url, "POST", "/jobs", headers=headers, body=booking)
+            elapsed = monotonic() - started
+
+    assert (status, body.get("code")) == (503, "EXTERNAL_SCHEDULE_TIMEOUT")
+    assert "job_id" not in body
+    assert elapsed < 1.5
+    assert fake.requests[0].path == "/v1/spaces/ROOM-301/schedule"
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone() == (0,)

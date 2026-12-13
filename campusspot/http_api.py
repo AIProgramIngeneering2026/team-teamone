@@ -11,7 +11,11 @@ from .api.errors import (
     extract_gateway_context, invalid_field, map_exception_to_error, validate_idempotency_key,
 )
 from .job_api import BookingAPI
-from .schedule_adapter import HttpScheduleAdapter
+from .schedule_adapter import (
+    DEFAULT_SCHEDULE_TIMEOUT_SECONDS,
+    DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
+    HttpScheduleAdapter,
+)
 from .storage import apply_migrations_to_path
 
 
@@ -24,8 +28,21 @@ def unique_object(pairs):
     return obj
 
 
-def create_booking_api(db_path, *, schedule_url=None, clock=None):
-    schedule = HttpScheduleAdapter(schedule_url) if schedule_url else None
+def create_booking_api(
+    db_path,
+    *,
+    schedule_url=None,
+    clock=None,
+    schedule_timeout_seconds=DEFAULT_SCHEDULE_TIMEOUT_SECONDS,
+    schedule_total_timeout_seconds=DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
+):
+    schedule = None
+    if schedule_url:
+        schedule = HttpScheduleAdapter(
+            schedule_url,
+            timeout_seconds=schedule_timeout_seconds,
+            total_timeout_seconds=schedule_total_timeout_seconds,
+        )
     return BookingAPI(db_path, clock=clock, schedule=schedule)
 
 
@@ -96,6 +113,10 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--schedule-url", default=None)
+    parser.add_argument("--schedule-timeout", type=float, default=DEFAULT_SCHEDULE_TIMEOUT_SECONDS)
+    parser.add_argument(
+        "--schedule-total-timeout", type=float, default=DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
+    )
     args = parser.parse_args()
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
@@ -103,7 +124,12 @@ def main():
     apply_migrations_to_path(args.db)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
-        server.api = create_booking_api(args.db, schedule_url=args.schedule_url)
+        server.api = create_booking_api(
+            args.db,
+            schedule_url=args.schedule_url,
+            schedule_timeout_seconds=args.schedule_timeout,
+            schedule_total_timeout_seconds=args.schedule_total_timeout,
+        )
         server.serve_forever()
 
 
