@@ -153,6 +153,8 @@ class HttpScheduleAdapter:
             if payload["space_id"] != space_id:
                 raise ValueError("Ответ содержит расписание другой аудитории")
             raw_slots = payload["slots"]
+            if not isinstance(raw_slots, list):
+                raise ValueError("Поле slots должно быть массивом")
             return [
                 ScheduleSlot(
                     space_id=space_id,

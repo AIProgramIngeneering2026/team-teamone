@@ -243,7 +243,21 @@ def test_http_schedule_adapter_with_transport_failures_raises_domain_errors() ->
             adapter.get_slots_for_space("ROOM-301")
 
 
-def test_post_jobs_classroom_with_free_fake_schedule_confirms_booking(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "slots",
+    [
+        pytest.param([], id="no-classes"),
+        pytest.param(
+            [{
+                "start_time": "2026-12-14T10:00:00+05:00",
+                "end_time": "2026-12-14T11:30:00+05:00",
+                "title": "Лекция",
+            }],
+            id="class-outside-booking",
+        ),
+    ],
+)
+def test_post_jobs_classroom_with_free_fake_schedule_confirms_booking(tmp_path, slots) -> None:
     # Arrange
     clock = FixedClock(datetime(2026, 12, 14, 9, 0, tzinfo=TZ_YEKAT))
     db_path = tmp_path / "campusspot.db"
@@ -254,16 +268,7 @@ def test_post_jobs_classroom_with_free_fake_schedule_confirms_booking(tmp_path) 
     }
 
     with FakeScheduleServer() as fake:
-        fake.set_schedule(
-            "ROOM-301",
-            [
-                {
-                    "start_time": "2026-12-14T10:00:00+05:00",
-                    "end_time": "2026-12-14T11:30:00+05:00",
-                    "title": "Лекция",
-                }
-            ],
-        )
+        fake.set_schedule("ROOM-301", slots)
         with _running_api_server(db_path, schedule_url=fake.base_url, clock=clock) as (
             api_url,
             _,
@@ -318,6 +323,33 @@ def test_post_jobs_rejects_schedule_for_a_different_classroom(tmp_path) -> None:
 
     with FakeScheduleServer() as fake:
         fake.enqueue(FakeResponse.json_ok("ROOM-302", []))
+        with _running_api_server(db_path, schedule_url=fake.base_url, clock=clock) as (api_url, _):
+            status, body = _http_json(api_url, "POST", "/jobs", headers=headers, body=booking)
+
+    assert (status, body.get("code")) == (503, "EXTERNAL_SCHEDULE_BAD_RESPONSE")
+    assert "job_id" not in body
+    assert [request.path for request in fake.requests] == ["/v1/spaces/ROOM-301/schedule"]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone() == (0,)
+
+
+def test_post_jobs_rejects_schedule_with_slots_object(tmp_path) -> None:
+    db_path = tmp_path / "campusspot.db"
+    clock = FixedClock(datetime(2026, 12, 14, 9, 0, tzinfo=TZ_YEKAT))
+    headers = {
+        "X-User-Id": "teacher-1",
+        "X-User-Role": "teacher",
+        "Idempotency-Key": "schedule-slots-object-1",
+    }
+    booking = {
+        "space_id": "ROOM-301",
+        "start_time": "2026-12-14T12:00:00+05:00",
+        "end_time": "2026-12-14T13:30:00+05:00",
+    }
+
+    with FakeScheduleServer() as fake:
+        fake.enqueue(FakeResponse(body={"space_id": "ROOM-301", "slots": {}}))
         with _running_api_server(db_path, schedule_url=fake.base_url, clock=clock) as (api_url, _):
             status, body = _http_json(api_url, "POST", "/jobs", headers=headers, body=booking)
 
