@@ -8,7 +8,9 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+import campusspot.schedule_adapter as schedule_adapter_module
 from campusspot.api.errors import (
+    ExternalScheduleBadResponseError,
     ExternalScheduleTimeoutError,
     ExternalScheduleUnavailableError,
 )
@@ -117,6 +119,93 @@ def test_http_schedule_adapter_with_fake_server_parses_slots() -> None:
     assert fake.requests[0].headers["accept"] == "application/json"
 
 
+def test_http_schedule_adapter_reads_body_before_rejecting_wrong_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Arrange
+    class ReadTrackingResponse:
+        def __init__(self, response) -> None:
+            self._response = response
+            self.read_count = 0
+            self.body = b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return self._response.__exit__(exc_type, exc, traceback)
+
+        def __getattr__(self, name):
+            return getattr(self._response, name)
+
+        def read(self) -> bytes:
+            self.read_count += 1
+            self.body = self._response.read()
+            return self.body
+
+    with FakeScheduleServer() as fake:
+        fake.enqueue(
+            FakeResponse(
+                status=201,
+                body={"space_id": "ROOM-301", "slots": []},
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "X-Schedule-Contract": "v1",
+                },
+            )
+        )
+        adapter = HttpScheduleAdapter(fake.base_url)
+        real_urlopen = schedule_adapter_module.urlopen
+        tracked_responses: list[ReadTrackingResponse] = []
+
+        def tracking_urlopen(*args, **kwargs):
+            tracked = ReadTrackingResponse(real_urlopen(*args, **kwargs))
+            tracked_responses.append(tracked)
+            return tracked
+
+        monkeypatch.setattr(schedule_adapter_module, "urlopen", tracking_urlopen)
+
+        # Act & Assert
+        with pytest.raises(ExternalScheduleBadResponseError):
+            adapter.get_slots_for_space("ROOM-301")
+
+    # The response had a readable body, but status 201 violates the GET contract (200 only).
+    assert tracked_responses[0].read_count == 1
+    assert json.loads(tracked_responses[0].body.decode("utf-8")) == {
+        "space_id": "ROOM-301",
+        "slots": [],
+    }
+    assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/json; charset=utf-8"},
+        {"Content-Type": "text/plain", "X-Schedule-Contract": "v1"},
+        {"Content-Type": "application/json", "X-Schedule-Contract": "v2"},
+    ],
+    ids=["missing-contract-header", "wrong-content-type", "unsupported-contract-version"],
+)
+def test_http_schedule_adapter_rejects_missing_or_invalid_contract_headers(
+    headers: dict[str, str],
+) -> None:
+    with FakeScheduleServer() as fake:
+        fake.enqueue(
+            FakeResponse(
+                status=200,
+                body={"space_id": "ROOM-301", "slots": []},
+                headers=headers,
+            )
+        )
+        adapter = HttpScheduleAdapter(fake.base_url)
+
+        with pytest.raises(ExternalScheduleBadResponseError):
+            adapter.get_slots_for_space("ROOM-301")
+
+        assert len(fake.requests) == 1
+
+
 def test_http_schedule_adapter_with_transport_failures_raises_domain_errors() -> None:
     # Arrange & Act & Assert
     with FakeScheduleServer() as fake:
@@ -135,7 +224,7 @@ def test_http_schedule_adapter_with_transport_failures_raises_domain_errors() ->
             adapter.get_slots_for_space("ROOM-301")
 
         fake.enqueue(FakeResponse(status=200, body="not-json"))
-        with pytest.raises(ExternalScheduleUnavailableError):
+        with pytest.raises(ExternalScheduleBadResponseError):
             adapter.get_slots_for_space("ROOM-301")
 
         fake.enqueue(
@@ -144,7 +233,7 @@ def test_http_schedule_adapter_with_transport_failures_raises_domain_errors() ->
                 [{"start_time": "2026-12-14T10:00:00", "end_time": "2026-12-14T11:00:00"}],
             )
         )
-        with pytest.raises(ExternalScheduleUnavailableError):
+        with pytest.raises(ExternalScheduleBadResponseError):
             adapter.get_slots_for_space("ROOM-301")
 
 
