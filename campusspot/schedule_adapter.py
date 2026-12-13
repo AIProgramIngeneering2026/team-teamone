@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 from .api.errors import (
     ExternalScheduleBadResponseError,
     ExternalScheduleTimeoutError,
-    ExternalScheduleUnavailableError,
+    ExternalScheduleBadResponseError,
 )
 from .conflict_check import ScheduleSlot
 
