@@ -11,7 +11,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
-from .api.errors import ExternalScheduleTimeoutError, ExternalScheduleUnavailableError
+from .api.errors import (
+    ExternalScheduleBadResponseError,
+    ExternalScheduleTimeoutError,
+    ExternalScheduleUnavailableError,
+)
 from .conflict_check import ScheduleSlot
 
 
@@ -56,17 +60,40 @@ class HttpScheduleAdapter:
         )
         try:
             with urlopen(request, timeout=self._timeout_seconds) as response:
+                status = response.status
+                headers = response.headers
                 raw_body = response.read()
         except (TimeoutError, socket.timeout) as exc:
             raise ExternalScheduleTimeoutError() from exc
         except HTTPError as exc:
-            raise ExternalScheduleUnavailableError() from exc
+            # HTTPError также содержит тело и заголовки ответа; считываем тело,
+            # прежде чем классифицировать HTTP-статус как отказ контракта/сервиса.
+            try:
+                exc.read()
+            except (TimeoutError, socket.timeout) as read_exc:
+                raise ExternalScheduleTimeoutError() from read_exc
+            except (http.client.HTTPException, OSError) as read_exc:
+                raise ExternalScheduleUnavailableError() from read_exc
+            if 500 <= exc.code < 600:
+                raise ExternalScheduleUnavailableError() from exc
+            raise ExternalScheduleBadResponseError() from exc
         except URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise ExternalScheduleTimeoutError() from exc
             raise ExternalScheduleUnavailableError() from exc
         except (http.client.HTTPException, OSError) as exc:
             raise ExternalScheduleUnavailableError() from exc
+
+        if status != 200:
+            if 500 <= status < 600:
+                raise ExternalScheduleUnavailableError()
+            raise ExternalScheduleBadResponseError()
+
+        content_type = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise ExternalScheduleBadResponseError()
+        if (headers.get("X-Schedule-Contract") or "").strip() != "v1":
+            raise ExternalScheduleBadResponseError()
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -81,4 +108,4 @@ class HttpScheduleAdapter:
                 for item in raw_slots
             ]
         except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-            raise ExternalScheduleUnavailableError() from exc
+            raise ExternalScheduleBadResponseError() from exc
