@@ -11,6 +11,7 @@ from .api.errors import (
     extract_gateway_context, invalid_field, map_exception_to_error, validate_idempotency_key,
 )
 from .job_api import BookingAPI
+from .schedule_adapter import HttpScheduleAdapter
 from .storage import apply_migrations_to_path
 
 
@@ -21,6 +22,11 @@ def unique_object(pairs):
             raise invalid_field("")
         obj[name] = value
     return obj
+
+
+def create_booking_api(db_path, *, schedule_url=None, clock=None):
+    schedule = HttpScheduleAdapter(schedule_url) if schedule_url else None
+    return BookingAPI(db_path, clock=clock, schedule=schedule)
 
 
 class BookingHandler(BaseHTTPRequestHandler):
@@ -89,6 +95,7 @@ def main():
     parser.add_argument("--gateway-ca", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--schedule-url", default=None)
     args = parser.parse_args()
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
@@ -96,7 +103,7 @@ def main():
     apply_migrations_to_path(args.db)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
-        server.api = BookingAPI(args.db)
+        server.api = create_booking_api(args.db, schedule_url=args.schedule_url)
         server.serve_forever()
 
 
