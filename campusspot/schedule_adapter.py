@@ -97,6 +97,8 @@ class HttpScheduleAdapter:
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
+            if payload["space_id"] != space_id:
+                raise ValueError("Ответ содержит расписание другой аудитории")
             raw_slots = payload["slots"]
             return [
                 ScheduleSlot(
