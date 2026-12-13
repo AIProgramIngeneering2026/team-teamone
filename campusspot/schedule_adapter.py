@@ -70,6 +70,8 @@ class HttpScheduleAdapter:
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(payload, dict) or payload.get("space_id") != space_id:
+                raise ValueError("space_id в ответе не совпадает с запрошенным помещением")
             raw_slots = payload["slots"]
             return [
                 ScheduleSlot(
