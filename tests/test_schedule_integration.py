@@ -293,3 +293,25 @@ def test_post_jobs_classroom_without_schedule_url_returns_503(tmp_path) -> None:
     # Assert
     assert status == 503
     assert body["code"] == "EXTERNAL_SCHEDULE_UNAVAILABLE"
+
+
+def test_http_schedule_adapter_with_mismatched_space_id_raises_unavailable() -> None:
+    # Arrange
+    with FakeScheduleServer() as fake:
+        adapter = HttpScheduleAdapter(fake.base_url)
+        fake.enqueue(
+            FakeResponse.json_ok(
+                "ROOM-999",
+                [
+                    {
+                        "start_time": "2026-12-14T10:00:00+05:00",
+                        "end_time": "2026-12-14T11:30:00+05:00",
+                        "title": "Чужая пара",
+                    }
+                ],
+            )
+        )
+
+        # Act & Assert
+        with pytest.raises(ExternalScheduleUnavailableError):
+            adapter.get_slots_for_space("ROOM-301")
