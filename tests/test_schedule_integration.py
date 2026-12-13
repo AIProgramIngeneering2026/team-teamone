@@ -402,5 +402,5 @@ def test_http_schedule_adapter_with_mismatched_space_id_raises_unavailable() -> 
         )
 
         # Act & Assert
-        with pytest.raises(ExternalScheduleUnavailableError):
+        with pytest.raises(ExternalScheduleBadResponseError):
             adapter.get_slots_for_space("ROOM-301")
