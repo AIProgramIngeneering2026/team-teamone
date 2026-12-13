@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from datetime import datetime
 import http.client
 import json
@@ -26,6 +26,10 @@ from .conflict_check import ScheduleSlot
 DEFAULT_SCHEDULE_TIMEOUT_SECONDS = 2.0
 DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS = 3.0
 _MAX_IN_FLIGHT_REQUESTS = 16
+
+
+class _TemporaryScheduleError(ExternalScheduleUnavailableError):
+    """Сервис временно недоступен и не задал Retry-After."""
 
 
 def _parse_timestamp(value: Any) -> datetime:
@@ -74,7 +78,15 @@ class HttpScheduleAdapter:
     def get_slots_for_space(self, space_id: str) -> list[ScheduleSlot]:
         """Возвращает учебные занятия аудитории из внешнего сервиса расписания."""
         operation_deadline = monotonic() + self._total_timeout_seconds
-        if not self._in_flight.acquire(timeout=self._total_timeout_seconds):
+        try:
+            return self._get_slots_once(space_id, operation_deadline)
+        except _TemporaryScheduleError:
+            # Повторяем только GET и только один раз. Срок остаётся общим.
+            return self._get_slots_once(space_id, operation_deadline)
+
+    def _get_slots_once(self, space_id: str, operation_deadline: float) -> list[ScheduleSlot]:
+        remaining = operation_deadline - monotonic()
+        if remaining <= 0 or not self._in_flight.acquire(timeout=remaining):
             raise ExternalScheduleTimeoutError()
 
         attempt_deadline = min(operation_deadline, monotonic() + self._timeout_seconds)
@@ -102,7 +114,7 @@ class HttpScheduleAdapter:
 
         try:
             return result.result(timeout=max(0.0, attempt_deadline - monotonic()))
-        except TimeoutError as exc:
+        except FutureTimeoutError as exc:
             raise ExternalScheduleTimeoutError() from exc
 
     def _fetch_slots(self, space_id: str, socket_timeout: float) -> list[ScheduleSlot]:
@@ -112,24 +124,17 @@ class HttpScheduleAdapter:
             headers={"Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=socket_timeout) as response:
+            try:
+                response = urlopen(request, timeout=socket_timeout)
+            except HTTPError as exc:
+                # У HTTPError тоже есть тело. Читаем и закрываем ответ до повтора.
+                response = exc
+            with response:
                 status = response.status
                 headers = response.headers
                 raw_body = response.read()
         except (TimeoutError, socket.timeout) as exc:
             raise ExternalScheduleTimeoutError() from exc
-        except HTTPError as exc:
-            # HTTPError также содержит тело и заголовки ответа; считываем тело,
-            # прежде чем классифицировать HTTP-статус как отказ контракта/сервиса.
-            try:
-                exc.read()
-            except (TimeoutError, socket.timeout) as read_exc:
-                raise ExternalScheduleTimeoutError() from read_exc
-            except (http.client.HTTPException, OSError) as read_exc:
-                raise ExternalScheduleUnavailableError() from read_exc
-            if 500 <= exc.code < 600:
-                raise ExternalScheduleUnavailableError() from exc
-            raise ExternalScheduleBadResponseError() from exc
         except URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
                 raise ExternalScheduleTimeoutError() from exc
@@ -137,6 +142,8 @@ class HttpScheduleAdapter:
         except (http.client.HTTPException, OSError) as exc:
             raise ExternalScheduleUnavailableError() from exc
 
+        if status in {502, 503, 504} and "Retry-After" not in headers:
+            raise _TemporaryScheduleError()
         if status != 200:
             if 500 <= status < 600:
                 raise ExternalScheduleUnavailableError()

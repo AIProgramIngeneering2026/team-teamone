@@ -221,7 +221,7 @@ def test_http_schedule_adapter_with_transport_failures_raises_domain_errors() ->
         with pytest.raises(ExternalScheduleTimeoutError):
             adapter.get_slots_for_space("ROOM-301")
 
-        fake.enqueue(FakeResponse.error(503))
+        fake.enqueue(FakeResponse.error(503), FakeResponse.error(503))
         with pytest.raises(ExternalScheduleUnavailableError):
             adapter.get_slots_for_space("ROOM-301")
 
@@ -518,3 +518,95 @@ def test_http_schedule_adapter_with_mismatched_space_id_raises_unavailable() -> 
         # Act & Assert
         with pytest.raises(ExternalScheduleBadResponseError):
             adapter.get_slots_for_space("ROOM-301")
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected", "calls"),
+    [
+        pytest.param((503, 200), (201, "CONFIRMED"), 2, id="temporary-failure"),
+        pytest.param((403, 200), (503, "EXTERNAL_SCHEDULE_BAD_RESPONSE"), 1, id="refused"),
+        pytest.param((502, 504), (503, "EXTERNAL_SCHEDULE_UNAVAILABLE"), 2, id="limit"),
+    ],
+)
+def test_post_jobs_schedule_retries(tmp_path, responses, expected, calls) -> None:
+    db_path = tmp_path / "campusspot.db"
+    clock = FixedClock(datetime(2026, 12, 14, 9, 0, tzinfo=TZ_YEKAT))
+    headers = {
+        "X-User-Id": "teacher-1",
+        "X-User-Role": "teacher",
+        "Idempotency-Key": "schedule-retry",
+    }
+    booking = {
+        "space_id": "ROOM-301",
+        "start_time": "2026-12-14T12:00:00+05:00",
+        "end_time": "2026-12-14T13:30:00+05:00",
+    }
+    with FakeScheduleServer() as fake:
+        # После отказа 403 успешный ответ должен остаться в очереди.
+        for code in responses:
+            fake.enqueue(FakeResponse.json_ok("ROOM-301", []) if code == 200 else FakeResponse.error(code))
+
+        with _running_api_server(db_path, schedule_url=fake.base_url, clock=clock) as (url, _):
+            status, body = _http_json(url, "POST", "/jobs", headers=headers, body=booking)
+
+    assert (status, body.get("status") if status == 201 else body.get("code")) == expected
+    assert [(r.method, r.path) for r in fake.requests] == [
+        ("GET", "/v1/spaces/ROOM-301/schedule")
+    ] * calls
+    # Повтор GET не создаёт вторую бронь. При ошибке откатывается и ключ.
+    count = 1 if status == 201 else 0
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (count,)
+        assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone() == (count,)
+
+
+def test_schedule_rejects_invalid_slots_after_temporary_failure() -> None:
+    with FakeScheduleServer() as fake:
+        fake.enqueue(
+            FakeResponse.error(503),
+            FakeResponse(body={"space_id": "ROOM-301", "slots": {}}),
+            FakeResponse.json_ok("ROOM-301", []),
+        )
+        with pytest.raises(ExternalScheduleBadResponseError):
+            HttpScheduleAdapter(fake.base_url).get_slots_for_space("ROOM-301")
+        assert len(fake.requests) == 2
+
+
+def test_schedule_does_not_retry_immediately_with_retry_after() -> None:
+    with FakeScheduleServer() as fake:
+        fake.enqueue(FakeResponse.error(503, headers={"Retry-After": "30"}))
+        with pytest.raises(ExternalScheduleUnavailableError):
+            HttpScheduleAdapter(fake.base_url).get_slots_for_space("ROOM-301")
+        assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize("elapsed", [1.5, 2.0])
+def test_schedule_retry_uses_remaining_budget(monkeypatch, elapsed) -> None:
+    # Управляем временем без sleep и зависимости от нагрузки на CI.
+    now = 0.0
+    timeouts = []
+    real_urlopen = schedule_adapter_module.urlopen
+
+    def timed_urlopen(request, *, timeout):
+        nonlocal now
+        timeouts.append(timeout)
+        try:
+            return real_urlopen(request, timeout=timeout)
+        finally:
+            if len(timeouts) == 1:
+                now += elapsed
+
+    monkeypatch.setattr(schedule_adapter_module, "monotonic", lambda: now)
+    monkeypatch.setattr(schedule_adapter_module, "urlopen", timed_urlopen)
+    with FakeScheduleServer() as fake:
+        fake.enqueue(FakeResponse.error(504), FakeResponse.json_ok("ROOM-301", []))
+        adapter = HttpScheduleAdapter(fake.base_url, timeout_seconds=2, total_timeout_seconds=2)
+
+        if elapsed == 2:
+            with pytest.raises(ExternalScheduleTimeoutError):
+                adapter.get_slots_for_space("ROOM-301")
+            assert timeouts == [2]
+        else:
+            assert adapter.get_slots_for_space("ROOM-301") == []
+            assert timeouts == [2, 0.5]
+        assert len(fake.requests) == len(timeouts)
