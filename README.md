@@ -3,6 +3,45 @@
 **CampusSpot** — проект серверного API для бронирования коворкингов, зон проектной работы и свободных от занятий аудиторий университетского кампуса. Сейчас команда определяет границы первой версии и правила бронирования.
 
 
+## Запуск в Docker (7.5)
+
+Из корня чистого клона с Docker Compose v2.20+ и Linux-контейнерами выполните одну команду.
+Для работы нужны реализация PostgreSQL и маршруты `/live`, `/ready` из [#62](https://github.com/AIProgramIngeneering2026/team-teamone/pull/62).
+
+```sh
+docker compose up --build -d --wait
+```
+
+Личные токены, локальные Python, PostgreSQL и файл `.env` не нужны.
+Для смены порта или уровня журналирования скопируйте `.env.example` в `.env` перед запуском.
+База доступна только в сети Compose. При первом запуске создаётся случайный пароль.
+API ждёт готовности PostgreSQL, применяет миграции при старте и слушает
+`https://localhost:8443`. Для учебного стенда API создаёт временные сертификаты
+сервера и клиента. Обычный запрос без клиентского сертификата не пройдёт mTLS.
+
+### Проверка и остановка
+
+```sh
+docker compose ps
+docker compose exec api curl -sS -i --cacert /tmp/tls/localhost.crt --cert /tmp/tls/gateway.crt --key /tmp/tls/gateway.key https://localhost:8443/ready
+docker compose exec db psql -U campusspot -d campusspot -c "SELECT version FROM schema_migrations ORDER BY version"
+```
+
+Оба сервиса должны быть `healthy`, ответ — HTTP 200 и `{"status": "ready"}`.
+При ошибке посмотрите `docker compose logs api db`. Для проверки отказа выполните
+`docker compose stop db` и повторите запрос к `/ready` (503), затем к `/live` (200).
+После `docker compose start db` дождитесь 200 от `/ready` без перезапуска API.
+
+Для прогона тестов из корня проекта в отдельном контейнере выполните
+(команда для Bash и PowerShell, тесты с `PG_BIN` требуют отдельного окружения):
+
+```sh
+docker compose run --rm --no-deps -v "${PWD}:/src:ro" -w /src api sh -c "pip install --target /tmp/deps pytest PyYAML && PYTHONPATH=/tmp/deps python -m pytest -q -p no:cacheprovider"
+```
+
+Остановка — `docker compose down`. Данные и пароль сохраняются в именованных томах.
+Только для полного удаления тестовой БД вместе с паролем используйте `docker compose down -v`.
+
 ## Контекст и проблема
 
 ### Масштаб нового кампуса

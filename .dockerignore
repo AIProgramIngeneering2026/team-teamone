@@ -1,0 +1,6 @@
+**
+!campusspot/
+!campusspot/**/*.py
+!migrations/
+!migrations/**/*.sql
+!docker-start.sh
