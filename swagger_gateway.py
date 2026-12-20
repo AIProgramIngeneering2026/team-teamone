@@ -33,18 +33,20 @@ def api_request(method, path, headers, body):
     try:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
-        return response.status, response.read()
+        return response.status, response.read(), response.getheader("X-Correlation-ID")
     finally:
         conn.close()
 
 
 class SwaggerHandler(BaseHTTPRequestHandler):
-    def reply(self, status, data, mime="application/json"):
+    def reply(self, status, data, mime="application/json", *, correlation_id=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        if correlation_id:
+            self.send_header("X-Correlation-ID", correlation_id)
         self.end_headers()
         self.wfile.write(data)
 
@@ -83,10 +85,10 @@ class SwaggerHandler(BaseHTTPRequestHandler):
             return self.send_error(400)
         headers = {name: self.headers[name] for name in names if name in self.headers}
         try:
-            status, data = api_request(self.command, path, headers, body)
+            status, data, correlation_id = api_request(self.command, path, headers, body)
         except (OSError, HTTPException):
             return self.reply(502, b'{"error":"API unavailable"}')
-        self.reply(status, data)
+        self.reply(status, data, correlation_id=correlation_id)
 
     do_GET = do_POST = dispatch
 
