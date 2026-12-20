@@ -4,3 +4,8 @@
 !migrations/
 !migrations/**/*.sql
 !docker-start.sh
+!docs/
+!docs/api/
+!docs/api/jobs-runtime.yaml
+!docs/api/openapi.yaml
+!swagger_gateway.py

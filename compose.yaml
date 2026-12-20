@@ -37,6 +37,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - auth:/run/db-auth:ro
+      - gateway:/run/gateway
     ports:
       - "127.0.0.1:${API_PORT:-8443}:8443"
     healthcheck:
@@ -45,6 +46,24 @@ services:
       timeout: 5s
       retries: 12
 
+  swagger:
+    build:
+      context: .
+      target: swagger
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - gateway:/run/gateway:ro
+    ports:
+      - "127.0.0.1:${SWAGGER_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/live', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
 volumes:
+  gateway:
   pgdata:
   auth:

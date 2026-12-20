@@ -19,6 +19,26 @@ API ждёт готовности PostgreSQL, применяет миграци�
 `https://localhost:8443`. Для учебного стенда API создаёт временные сертификаты
 сервера и клиента. Обычный запрос без клиентского сертификата не пройдёт mTLS.
 
+### Swagger UI и Try it out
+
+Откройте [http://localhost:8080](http://localhost:8080) и выберите
+`GET /ready` → **Try it out** → **Execute**. Ожидается HTTP 200 и `{"status":"ready"}`.
+Для другого порта задайте `SWAGGER_PORT` в `.env` до запуска.
+
+Интерфейс использует `docs/api/jobs-runtime.yaml` и загружает общие схемы из
+`openapi.yaml`. Для проверки брони выберите `POST /jobs`, укажите `X-User-Id` = `u-1`,
+`X-User-Role` = `student` и новый `Idempotency-Key`, например `demo-001`.
+В примере для `CW-10` замените даты на будущий свободный интервал длительностью
+один час с часовым поясом. Запрос создаёт запись в БД. Полученный `job_id`
+используйте в `GET /jobs/{id}` и `GET /jobs/{id}/result` с тем же пользователем.
+
+Браузер обращается по HTTP к локальному сервису `swagger`, а тот проверяет
+сертификат API и подключается к нему по mTLS. Клиентский ключ доступен шлюзу
+только для чтения и в браузер не передаётся. Прямой доступ к порту 8443
+по-прежнему требует клиентского сертификата. Шлюз позволяет задавать пользователя
+и роль вручную, поэтому используйте его только на локальном учебном стенде
+с тестовыми данными. Не публикуйте порт 8080 в сети.
+
 ### Проверка и остановка
 
 ```sh
@@ -27,8 +47,8 @@ docker compose exec api curl -sS -i --cacert /tmp/tls/localhost.crt --cert /tmp/
 docker compose exec db psql -U campusspot -d campusspot -c "SELECT version FROM schema_migrations ORDER BY version"
 ```
 
-Оба сервиса должны быть `healthy`, ответ — HTTP 200 и `{"status": "ready"}`.
-При ошибке посмотрите `docker compose logs api db`. Для проверки отказа выполните
+Все три сервиса должны быть `healthy`, ответ — HTTP 200 и `{"status": "ready"}`.
+При ошибке посмотрите `docker compose logs swagger api db`. Для проверки отказа выполните
 `docker compose stop db` и повторите запрос к `/ready` (503), затем к `/live` (200).
 После `docker compose start db` дождитесь 200 от `/ready` без перезапуска API.
 
