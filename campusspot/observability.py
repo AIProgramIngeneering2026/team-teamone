@@ -24,13 +24,12 @@ _SENSITIVE_KEY_PARTS = (
     "secret",
     "token",
     "authorization",
-    "api_key",
     "apikey",
     "cookie",
-    "private_key",
+    "privatekey",
     "credential",
     "document",
-    "raw_body",
+    "rawbody",
     "payload",
     "body",
     "dsn",
@@ -62,8 +61,11 @@ def resolve_correlation_id(
 ) -> str:
     """Извлекает валидный correlation ID из заголовка или генерирует новый req-..."""
     if headers is not None:
+        materialized: Mapping[str, str] | list[tuple[str, str]] = (
+            headers if isinstance(headers, Mapping) else list(headers)
+        )
         for header_name in ("X-Correlation-ID", "X-Request-ID"):
-            candidate = _extract_single_header(headers, header_name)
+            candidate = _extract_single_header(materialized, header_name)
             if isinstance(candidate, str):
                 cleaned = candidate.strip()
                 if _CORRELATION_ID_RE.fullmatch(cleaned):
@@ -114,8 +116,8 @@ def _redact_text(text: str) -> str:
 def _is_sensitive_key(key_name: str | None) -> bool:
     if not key_name:
         return False
-    lowered = key_name.lower()
-    return any(part in lowered for part in _SENSITIVE_KEY_PARTS)
+    normalized = re.sub(r"[\s_-]+", "", key_name.lower())
+    return any(part in normalized for part in _SENSITIVE_KEY_PARTS)
 
 
 def sanitize_log_data(value: Any, *, key_name: str | None = None) -> Any:
