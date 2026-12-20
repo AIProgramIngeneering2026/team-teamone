@@ -54,17 +54,25 @@ class BookingHandler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
-            headers = self.headers.items()
-            context = extract_gateway_context(headers)
             path = urlsplit(self.path).path
-            if path == "/jobs" and self.command == "POST":
-                key = validate_idempotency_key(headers)
-                status, body = self.server.api.create(context.user_id, context.role, key, self.read_body())
+            if self.command == "GET" and path == "/live":
+                status, body = 200, {"status": "alive"}
+            elif self.command == "GET" and path == "/ready":
+                if self.server.api.store.is_ready():
+                    status, body = 200, {"status": "ready"}
+                else:
+                    status, body = 503, {"status": "not_ready"}
             else:
-                match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
-                if self.command != "GET" or not match:
-                    raise RouteNotFoundError()
-                status, body = self.server.api.read(context.user_id, match[1], result=bool(match[2]))
+                headers = self.headers.items()
+                context = extract_gateway_context(headers)
+                if path == "/jobs" and self.command == "POST":
+                    key = validate_idempotency_key(headers)
+                    status, body = self.server.api.create(context.user_id, context.role, key, self.read_body())
+                else:
+                    match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
+                    if self.command != "GET" or not match:
+                        raise RouteNotFoundError()
+                    status, body = self.server.api.read(context.user_id, match[1], result=bool(match[2]))
         except Exception as exc:
             error = map_exception_to_error(exc)
             status, body = error.to_status_and_body()

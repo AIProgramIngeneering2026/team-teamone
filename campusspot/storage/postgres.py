@@ -48,6 +48,17 @@ class PostgresJobRepository(SqlJobRepository):
         super().__init__()
         self._url = url
 
+    def is_ready(self) -> bool:
+        try:
+            with connect(self._url) as conn:
+                conn.execute("SET LOCAL statement_timeout = '1s'")
+                if conn.execute("SHOW transaction_read_only").fetchone()["transaction_read_only"] != "off":
+                    return False
+                self._check_schema(conn)
+            return True
+        except psycopg.Error:
+            return False
+
     @contextmanager
     def _transaction(self, write=False):
         active = getattr(self._local, "conn", None)

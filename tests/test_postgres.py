@@ -113,3 +113,23 @@ def test_transfer_and_booking(cluster, tmp_path):
             first, second = pool.map(book, range(2))
         assert first == second and first[0] == 201
         assert api.store.count_active_by_user("bob") == 1
+
+
+def test_readiness_recovers_without_app_restart(cluster):
+    url, running = cluster
+    api = BookingAPI(url, clock=CLOCK)
+    with serve(api) as port:
+        def probe(stage, expected):
+            live = get(port, "/live")
+            ready = get(port, "/ready")
+            print(stage, "port", port, "/live", live, "/ready", ready)
+            assert live == (200, {"status": "alive"})
+            assert ready == expected
+
+        with running():
+            migrate_database(url)
+            probe("started", (200, {"status": "ready"}))
+        probe("stopped", (503, {"status": "not_ready"}))
+        with running():
+            probe("restarted", (200, {"status": "ready"}))
+            assert api.create("alice", "student", "after-restart", BODY)[0] == 201

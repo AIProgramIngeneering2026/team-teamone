@@ -184,6 +184,17 @@ class SqlJobRepository:
     def _read_transaction(self):
         raise NotImplementedError
 
+    @staticmethod
+    def _check_schema(conn):
+        conn.execute("""
+            SELECT j.job_id, s.space_id, h.seq, k.idempotency_key
+            FROM jobs j, spaces s, job_check_history h, idempotency_keys k
+            WHERE 1 = 0
+        """)
+
+    def is_ready(self) -> bool:
+        raise NotImplementedError
+
     # --- Работа с каталогом помещений ---
 
     def get_space(self, space_id: str) -> SpaceRecord | None:
@@ -707,6 +718,16 @@ class SqliteJobRepository(SqlJobRepository):
     ) -> None:
         self._db_path = Path(db_path)
         super().__init__(required_checks)
+
+    def is_ready(self) -> bool:
+        if not self.db_path.is_file():
+            return False
+        try:
+            with self._connect() as conn:
+                self._check_schema(conn)
+            return True
+        except sqlite3.Error:
+            return False
 
     @property
     def db_path(self) -> Path:

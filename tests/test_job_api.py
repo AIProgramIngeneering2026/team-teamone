@@ -159,6 +159,9 @@ def test_contract_routes_and_response_fields(tmp_path):
             method = "post" if "post" in item else "get"
             status, body = request(port, method.upper(), path.replace("{id}", job_id or ""))
             assert str(status) in item[method]["responses"] and status < 300
+            if path in ("/live", "/ready"):
+                assert body == {"status": "alive" if path == "/live" else "ready"}
+                continue
             job_id = body["job_id"]
             if path.endswith("/result"):
                 schema = item[method]["responses"]["200"]["content"]["application/json"]["schema"]
@@ -303,3 +306,14 @@ def test_classroom_booking_ending_near_lesson_checks_overlap(
     with closing(sqlite3.connect(db)) as conn:
         rows = conn.execute("SELECT status FROM jobs WHERE space_id = ?", (space_id,)).fetchall()
     assert rows == [(expected_job_status,)]
+
+
+def test_health_checks_without_user_headers(tmp_path):
+    db = tmp_path / "health.sqlite"
+    with running(db) as port:
+        assert request(port, "GET", "/ready", headers={}) == (200, {"status": "ready"})
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("DROP TABLE job_check_history")
+        assert request(port, "GET", "/ready", headers={}) == (503, {"status": "not_ready"})
+        assert request(port, "GET", "/live", headers={}) == (200, {"status": "alive"})
+        assert request(port, "GET", "/jobs/test", headers={})[0] != 200
