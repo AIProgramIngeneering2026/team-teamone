@@ -1,0 +1,69 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: campusspot
+      POSTGRES_USER: campusspot
+      POSTGRES_PASSWORD_FILE: /run/db-auth/password
+    # Пароль живёт столько же, сколько данные. Образ читает его до смены UID
+    # и после неё, поэтому файл доступен postgres и пользователю API.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -s "$$POSTGRES_PASSWORD_FILE" ]; then
+          umask 027
+          cat /proc/sys/kernel/random/uuid > /run/db-auth/new
+          chown postgres:10001 /run/db-auth/new
+          mv /run/db-auth/new "$$POSTGRES_PASSWORD_FILE"
+        fi
+        exec docker-entrypoint.sh postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - auth:/run/db-auth
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "campusspot", "-d", "campusspot"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://campusspot@db:5432/campusspot
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - auth:/run/db-auth:ro
+      - gateway:/run/gateway
+    ports:
+      - "127.0.0.1:${API_PORT:-8443}:8443"
+    healthcheck:
+      test: [CMD, curl, -fsS, --cacert, /tmp/tls/localhost.crt, --cert, /tmp/tls/gateway.crt, --key, /tmp/tls/gateway.key, https://localhost:8443/ready]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  swagger:
+    build:
+      context: .
+      target: swagger
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - gateway:/run/gateway:ro
+    ports:
+      - "127.0.0.1:${SWAGGER_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/live', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  gateway:
+  pgdata:
+  auth:
