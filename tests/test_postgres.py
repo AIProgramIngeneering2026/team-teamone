@@ -39,6 +39,10 @@ def cluster():
                         "-E", "UTF8", "-A", "scram-sha-256", "--pwfile", pwfile],
                        check=True, stdout=subprocess.DEVNULL)
         pwfile.unlink()
+        # Клиент работает по TCP. У тестового пользователя в CI может не быть
+        # доступа к системному каталогу Unix-сокетов /var/run/postgresql.
+        with (data / "postgresql.conf").open("a", encoding="ascii") as config:
+            config.write("\nunix_socket_directories = ''\n")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -46,8 +50,15 @@ def cluster():
         @contextmanager
         def running():
             ctl = [binaries / "pg_ctl", "-D", data, "-w", "-t", "20"]
-            subprocess.run([*ctl, "-l", Path(root) / "pg.log", "-o",
-                            f"-h 127.0.0.1 -p {port}", "start"], check=True)
+            log = Path(root) / "pg.log"
+            try:
+                subprocess.run([*ctl, "-l", log, "-o",
+                                f"-h 127.0.0.1 -p {port}", "start"], check=True)
+            except subprocess.CalledProcessError as exc:
+                if log.is_file():
+                    text = log.read_text(encoding="utf-8", errors="replace")
+                    exc.add_note("pg.log:\n" + text.replace(password, "***")[-4000:])
+                raise
             try:
                 yield
             finally:
