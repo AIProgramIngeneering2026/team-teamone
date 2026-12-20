@@ -10,7 +10,8 @@ from .api.errors import (
     JobNotFoundError, SpaceNotFoundError, invalid_field, map_tool_result_to_error,
 )
 from .observability import emit_event, get_correlation_id, set_job_id
-from .storage import SqliteBookingService, compute_payload_hash
+from .storage import compute_payload_hash, open_repository
+from .storage.repository import SqlBookingService
 
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 
@@ -56,9 +57,10 @@ def job_body(job):
 
 class BookingAPI:
     def __init__(self, db_path, *, clock=None, schedule=None):
-        self.service = SqliteBookingService(db_path, clock or ServerClock(),
-                                            schedule=schedule or UnconfiguredSchedule())
-        self.store = self.service.repository
+        self.store = open_repository(db_path)
+        self.service = SqlBookingService(
+            self.store, clock or ServerClock(), schedule=schedule or UnconfiguredSchedule()
+        )
 
     def create(self, user, role, key, body):
         fields = parse_body(body)

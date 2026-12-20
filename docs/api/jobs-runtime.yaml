@@ -17,6 +17,31 @@ components:
         application/json:
           schema: {$ref: './openapi.yaml#/components/schemas/Job'}
 paths:
+  /live:
+    get:
+      operationId: liveness
+      summary: Проверить HTTP-процесс без обращения к БД. Достаточно mTLS.
+      responses:
+        '200':
+          description: Процесс отвечает.
+          content:
+            application/json:
+              schema: {type: object, required: [status], properties: {status: {const: alive}}}
+  /ready:
+    get:
+      operationId: readiness
+      summary: Проверить доступность хранилища. Достаточно mTLS.
+      responses:
+        '200':
+          description: Хранилище доступно.
+          content:
+            application/json:
+              schema: {type: object, required: [status], properties: {status: {const: ready}}}
+        '503':
+          description: Хранилище недоступно или не готово.
+          content:
+            application/json:
+              schema: {type: object, required: [status], properties: {status: {const: not_ready}}}
   /jobs:
     parameters:
       - {$ref: './openapi.yaml#/components/parameters/UserId'}

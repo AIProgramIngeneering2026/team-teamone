@@ -26,4 +26,24 @@ __all__ = [
     "apply_migrations_to_path",
     "compute_payload_hash",
     "get_applied_migrations",
+    "migrate_database",
+    "open_repository",
 ]
+
+
+def is_postgres(database):
+    return str(database).startswith(("postgresql://", "postgres://"))
+
+
+def open_repository(database):
+    if is_postgres(database):
+        from .postgres import PostgresJobRepository
+        return PostgresJobRepository(database)
+    return SqliteJobRepository(database)
+
+
+def migrate_database(database):
+    if is_postgres(database):
+        from .postgres import migrate
+        return migrate(database)
+    return apply_migrations_to_path(database)

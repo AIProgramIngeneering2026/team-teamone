@@ -460,6 +460,24 @@ def test_observability_helpers_validate_correlation_id_and_log_level() -> None:
     with pytest.raises(ValueError):
         configure_logging("VERBOSE")
 
+def test_health_requests_log_operations_without_user_headers(tmp_path) -> None:
+    clock = FixedClock(datetime(2026, 12, 16, 9, tzinfo=TZ_YEKAT))
+    with _capture_json_logs() as logs, _running_api_server(
+        tmp_path / "health.db", schedule_url=None, clock=clock
+    ) as url:
+        expected = {}
+        for path, operation in (("/live", "liveness"), ("/ready", "readiness")):
+            status, headers, _ = _http_json(url, "GET", path, headers={})
+            assert status == 200
+            expected[operation] = headers["x-correlation-id"]
+
+    assert expected["liveness"] != expected["readiness"]
+    assert {
+        event["operation"]: event["correlation_id"]
+        for event in logs.events if event["event"] == "http_request_finished"
+    } == expected
+
+
 def test_detect_operation_recognizes_health_and_business_routes() -> None:
     assert _detect_operation("GET", "/live") == "liveness"
     assert _detect_operation("GET", "/ready") == "readiness"
