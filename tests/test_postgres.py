@@ -90,6 +90,21 @@ def get(port, path, headers=None):
         conn.close()
 
 
+def test_seed_preserves_existing_spaces(cluster):
+    from campusspot.storage.postgres import MIGRATIONS, connect
+
+    url, running = cluster
+    with running(), connect(url) as conn:
+        conn.execute((MIGRATIONS / "001_initial_schema.sql").read_text(encoding="utf8"))
+        conn.execute("INSERT INTO spaces (space_id, category, name) VALUES "
+                     "('CW-10', 'coworking', 'Existing space')")
+        conn.execute((MIGRATIONS / "002_seed_spaces.sql").read_text(encoding="utf8"))
+        spaces = {row["space_id"]: row["name"] for row in conn.execute("SELECT * FROM spaces")}
+        assert spaces["CW-10"] == "Existing space"
+        assert spaces["CW-11"] == "Коворкинг №11"
+        assert len(spaces) == 7
+
+
 def test_transfer_and_booking(cluster, tmp_path):
     from campusspot.storage.transfer import transfer
 

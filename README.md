@@ -147,10 +147,12 @@ python -m campusspot.http_api --db campusspot.sqlite --cert server.pem --key ser
 Из корня репозитория установите зависимости для тестов (Python 3.10+):
 
 ```sh
-python -m pip install pytest PyYAML coverage
+python -m pip install pytest PyYAML coverage -r requirements.txt
 ```
 
-Одной командой запускаются тесты домена, SQLite, HTTP, внешней интеграции и OpenAPI:
+Одной командой запускаются тесты домена, SQLite, HTTP, внешней интеграции и OpenAPI.
+Для тестов PostgreSQL задайте `PG_BIN` по инструкции в разделе 7.4.
+Без этой переменной pytest пропустит их.
 
 ```sh
 python -m pytest -q
