@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from campusspot.http_api import BookingHandler, create_booking_api
+from campusspot.http_api import BookingHandler, _detect_operation, create_booking_api
 from campusspot.observability import (
     LOGGER_NAME,
     StructuredJsonFormatter,
@@ -459,3 +459,12 @@ def test_observability_helpers_validate_correlation_id_and_log_level() -> None:
 
     with pytest.raises(ValueError):
         configure_logging("VERBOSE")
+
+def test_detect_operation_recognizes_health_and_business_routes() -> None:
+    assert _detect_operation("GET", "/live") == "liveness"
+    assert _detect_operation("GET", "/ready") == "readiness"
+    assert _detect_operation("POST", "/jobs") == "create_job"
+    assert _detect_operation("GET", "/jobs/job-1") == "read_job"
+    assert _detect_operation("GET", "/jobs/job-1/result") == "read_job_result"
+    assert _detect_operation("POST", "/live") == "unknown"
+    assert _detect_operation("GET", "/other") == "unknown"
