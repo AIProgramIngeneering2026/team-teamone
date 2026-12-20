@@ -3,9 +3,12 @@
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
+import logging
 from threading import Lock
+from time import monotonic
 from typing import Protocol
 
+from .observability import emit_event, job_context
 from .tool_contract import Tool, ToolParams, ToolResult
 
 
@@ -106,6 +109,15 @@ _active: set[str] = set()
 _guard = Lock()
 
 
+def _operation_name(params: ToolParams) -> str:
+    raw = str(params.extra.get("operation", "create"))
+    return "create_job" if raw == "create" else raw
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((monotonic() - started) * 1000, 2)
+
+
 class Dispatcher:
     """Выполняет обязательные проверки при создании брони.
 
@@ -181,31 +193,106 @@ class Dispatcher:
             tools: Экземпляры Tool в порядке выполнения. Первый отказ или сбой
                 останавливает дальнейшие вызовы.
         """
-        history = []
-        for name, tool in tools:
-            if job.status == "CANCELLED":
-                return
+        operation = _operation_name(params)
+        started = monotonic()
+        history: list[ToolResult] = []
+
+        with job_context(job.job_id):
+            emit_event(
+                "job_started",
+                level=logging.INFO,
+                component="dispatcher",
+                operation=operation,
+                job_id=job.job_id,
+                status=job.status,
+                space_category=params.space_category,
+            )
+
+            for name, tool in tools:
+                if job.status == "CANCELLED":
+                    emit_event(
+                        "job_finished",
+                        level=logging.WARNING,
+                        component="dispatcher",
+                        operation=operation,
+                        job_id=job.job_id,
+                        status="CANCELLED",
+                        outcome="cancelled",
+                        error_code="CANCELLED",
+                        duration_ms=_elapsed_ms(started),
+                    )
+                    return
+                try:
+                    result = tool.execute(params)
+                except Exception as exc:
+                    # Job получает историю до сбоя включительно, а вызывающий код —
+                    # исходное исключение, чтобы различать, например, таймаут и отказ.
+                    failure = ToolResult(
+                        passed=False, tool_name=name,
+                        error_code=getattr(exc, "code", None) or type(exc).__name__,
+                        message=str(exc),
+                    )
+                    transitioned = _transition(job, "CANCELLED", (*history, failure))
+                    emit_event(
+                        "job_finished",
+                        level=logging.ERROR if transitioned else logging.WARNING,
+                        component="dispatcher",
+                        operation=operation,
+                        job_id=job.job_id,
+                        status="CANCELLED",
+                        outcome="failed" if transitioned else "cancelled",
+                        error_code=failure.error_code if transitioned else "CANCELLED",
+                        tool_name=name,
+                        duration_ms=_elapsed_ms(started),
+                    )
+                    if transitioned:
+                        raise
+                    return
+                history.append(result)
+                if not result.passed:
+                    transitioned = _transition(job, "CANCELLED", tuple(history))
+                    emit_event(
+                        "job_finished",
+                        level=logging.WARNING,
+                        component="dispatcher",
+                        operation=operation,
+                        job_id=job.job_id,
+                        status="CANCELLED",
+                        outcome="rejected" if transitioned else "cancelled",
+                        error_code=result.error_code if transitioned else "CANCELLED",
+                        tool_name=name,
+                        duration_ms=_elapsed_ms(started),
+                    )
+                    return
             try:
-                result = tool.execute(params)
-            except Exception as exc:
-                # Job получает историю до сбоя включительно, а вызывающий код —
-                # исходное исключение, чтобы различать, например, таймаут и отказ.
-                failure = ToolResult(
-                    passed=False, tool_name=name,
-                    error_code=getattr(exc, "code", None) or type(exc).__name__,
-                    message=str(exc),
+                transitioned = _transition(job, "CONFIRMED", tuple(history))
+            except SlotConflict as conflict:
+                cancelled = _transition(job, "CANCELLED", (*history, conflict.result))
+                emit_event(
+                    "job_finished",
+                    level=logging.WARNING,
+                    component="dispatcher",
+                    operation=operation,
+                    job_id=job.job_id,
+                    status="CANCELLED",
+                    outcome="rejected" if cancelled else "cancelled",
+                    error_code=conflict.result.error_code if cancelled else "CANCELLED",
+                    tool_name=conflict.result.tool_name,
+                    duration_ms=_elapsed_ms(started),
                 )
-                if _transition(job, "CANCELLED", (*history, failure)):
-                    raise
                 return
-            history.append(result)
-            if not result.passed:
-                _transition(job, "CANCELLED", tuple(history))
-                return
-        try:
-            _transition(job, "CONFIRMED", tuple(history))
-        except SlotConflict as conflict:
-            _transition(job, "CANCELLED", (*history, conflict.result))
+
+            emit_event(
+                "job_finished",
+                level=logging.INFO if transitioned else logging.WARNING,
+                component="dispatcher",
+                operation=operation,
+                job_id=job.job_id,
+                status="CONFIRMED" if transitioned else "CANCELLED",
+                outcome="confirmed" if transitioned else "cancelled",
+                error_code=None if transitioned else "CANCELLED",
+                duration_ms=_elapsed_ms(started),
+            )
 
 
 def _utc_params(params: ToolParams) -> ToolParams:

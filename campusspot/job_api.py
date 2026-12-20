@@ -1,5 +1,6 @@
 """Application operations for the public booking API."""
 from datetime import datetime, timezone
+import logging
 import re
 from uuid import uuid4
 
@@ -8,6 +9,7 @@ from .api.errors import (
     ExternalScheduleTimeoutError, ExternalScheduleUnavailableError, GatewayContextError,
     JobNotFoundError, SpaceNotFoundError, invalid_field, map_tool_result_to_error,
 )
+from .observability import emit_event, get_correlation_id, set_job_id
 from .storage import compute_payload_hash, open_repository
 from .storage.repository import SqlBookingService
 
@@ -63,19 +65,22 @@ class BookingAPI:
     def create(self, user, role, key, body):
         fields = parse_body(body)
         fingerprint = compute_payload_hash("create_job", fields)
+        correlation_id = get_correlation_id()
 
         def create_job():
             space = self.store.get_space(fields["space_id"])
             if space is None:
                 raise SpaceNotFoundError()
+            job_id = uuid4().hex
+            set_job_id(job_id)
             try:
-                job = self.service.create(dict(fields, job_id=uuid4().hex, user_id=user,
+                job = self.service.create(dict(fields, job_id=job_id, user_id=user,
                                                role=role, space_category=space.category))
             except TimeoutError as exc:
                 raise ExternalScheduleTimeoutError() from exc
             if job.status == "CONFIRMED":
                 return job.job_id, 201, job_body(job)
-            error = map_tool_result_to_error(job.history[-1])
+            error = map_tool_result_to_error(job.history[-1], correlation_id=correlation_id)
             return job.job_id, error.status_code, error.to_dict()
 
         def authorize_replay(record):
@@ -89,16 +94,47 @@ class BookingAPI:
                 return
             raise GatewayContextError()
 
-        record, _ = self.store.execute_idempotent(
+        record, replayed = self.store.execute_idempotent(
             user_id=user, idempotency_key=key, operation="create_job", payload_hash=fingerprint,
             action=create_job, authorize_replay=authorize_replay,
         )
+        if record.job_id is not None:
+            set_job_id(record.job_id)
+        if replayed:
+            emit_event(
+                "job_replayed",
+                level=logging.INFO,
+                component="job_api",
+                operation="create_job",
+                job_id=record.job_id,
+                outcome="replayed",
+                http_status=record.response_status,
+            )
         return record.response_status, record.response_body
 
     def read(self, user, job_id, *, result=False):
+        operation = "read_job_result" if result else "read_job"
         job = self.store.get_for_user(job_id, user)
         if job is None:
+            emit_event(
+                "job_read",
+                level=logging.WARNING,
+                component="job_api",
+                operation=operation,
+                outcome="not_found",
+                error_code="JOB_NOT_FOUND",
+            )
             raise JobNotFoundError()
+        set_job_id(job.job_id)
+        emit_event(
+            "job_read",
+            level=logging.INFO,
+            component="job_api",
+            operation=operation,
+            job_id=job.job_id,
+            status=job.status,
+            outcome="ok",
+        )
         if result:
             checks = [{"tool": item.tool_name, "passed": item.passed, "code": item.error_code}
                       for item in job.history]

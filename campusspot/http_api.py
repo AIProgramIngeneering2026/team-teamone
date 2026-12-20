@@ -2,9 +2,11 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 import re
 import ssl
+from time import monotonic
 from urllib.parse import urlsplit
 
 from .api.errors import (
@@ -12,6 +14,9 @@ from .api.errors import (
     extract_gateway_context, invalid_field, map_exception_to_error, validate_idempotency_key,
 )
 from .job_api import BookingAPI
+from .observability import (
+    configure_logging, emit_event, request_context, resolve_correlation_id,
+)
 from .schedule_adapter import (
     DEFAULT_SCHEDULE_TIMEOUT_SECONDS,
     DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
@@ -27,6 +32,19 @@ def unique_object(pairs):
             raise invalid_field("")
         obj[name] = value
     return obj
+
+
+def _detect_operation(method: str, path: str) -> str:
+    if method == "GET" and path == "/live":
+        return "liveness"
+    if method == "GET" and path == "/ready":
+        return "readiness"
+    if path == "/jobs" and method == "POST":
+        return "create_job"
+    match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
+    if method == "GET" and match:
+        return "read_job_result" if match[2] else "read_job"
+    return "unknown"
 
 
 def create_booking_api(
@@ -53,39 +71,76 @@ class BookingHandler(BaseHTTPRequestHandler):
         return values[0] if len(values) == 1 else None
 
     def dispatch(self):
-        try:
-            path = urlsplit(self.path).path
-            if self.command == "GET" and path == "/live":
-                status, body = 200, {"status": "alive"}
-            elif self.command == "GET" and path == "/ready":
-                if self.server.api.store.is_ready():
-                    status, body = 200, {"status": "ready"}
-                else:
-                    status, body = 503, {"status": "not_ready"}
-            else:
-                headers = self.headers.items()
-                context = extract_gateway_context(headers)
-                if path == "/jobs" and self.command == "POST":
+        started = monotonic()
+        headers = list(self.headers.items())
+        correlation_id = resolve_correlation_id(headers)
+        path = urlsplit(self.path).path
+        operation = _detect_operation(self.command, path)
+        error_code = None
+
+        with request_context(correlation_id):
+            try:
+                if operation == "liveness":
+                    status, body = 200, {"status": "alive"}
+                elif operation == "readiness":
+                    if self.server.api.store.is_ready():
+                        status, body = 200, {"status": "ready"}
+                    else:
+                        status, body = 503, {"status": "not_ready"}
+                elif path == "/jobs" and self.command == "POST":
+                    context = extract_gateway_context(headers)
                     key = validate_idempotency_key(headers)
-                    status, body = self.server.api.create(context.user_id, context.role, key, self.read_body())
+                    status, body = self.server.api.create(
+                        context.user_id, context.role, key, self.read_body()
+                    )
                 else:
                     match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
-                    if self.command != "GET" or not match:
+                    if self.command == "GET" and match:
+                        context = extract_gateway_context(headers)
+                        status, body = self.server.api.read(
+                            context.user_id, match[1], result=bool(match[2])
+                        )
+                    else:
+                        extract_gateway_context(headers)
                         raise RouteNotFoundError()
-                    status, body = self.server.api.read(context.user_id, match[1], result=bool(match[2]))
-        except Exception as exc:
-            error = map_exception_to_error(exc)
-            status, body = error.to_status_and_body()
-            if status >= 500:
-                self.log_error("request failed: %s", error.correlation_id)
-        payload = json.dumps(body, ensure_ascii=True, sort_keys=True).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(payload)
+            except Exception as exc:
+                error = map_exception_to_error(exc, correlation_id=correlation_id)
+                status, body = error.to_status_and_body()
+                error_code = error.code
+                if status >= 500:
+                    self.log_error("request failed: %s", error.correlation_id)
+            else:
+                if status >= 400 and isinstance(body, dict):
+                    code_val = body.get("code")
+                    if isinstance(code_val, str):
+                        error_code = code_val
+
+            payload = json.dumps(body, ensure_ascii=True, sort_keys=True).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Correlation-ID", correlation_id)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+
+            level = (
+                logging.ERROR
+                if status >= 500
+                else (logging.WARNING if status >= 400 else logging.INFO)
+            )
+            emit_event(
+                "http_request_finished",
+                level=level,
+                component="http_api",
+                operation=operation,
+                http_method=self.command,
+                http_status=status,
+                outcome="ok" if status < 400 else "error",
+                error_code=error_code,
+                duration_ms=round((monotonic() - started) * 1000, 2),
+            )
 
     do_GET = do_POST = dispatch
 
@@ -126,9 +181,11 @@ def main():
     parser.add_argument(
         "--schedule-total-timeout", type=float, default=DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
     )
+    parser.add_argument("--log-level", default=os.environ.get("LOG_LEVEL", "INFO"))
     args = parser.parse_args()
     if not args.db:
         parser.error("Provide --db or DATABASE_URL")
+    configure_logging(args.log_level)
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_cert_chain(args.cert, args.key)
