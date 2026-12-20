@@ -1,4 +1,4 @@
-"""Постоянное хранилище SQLite для Job, истории проверок и ключей идемпотентности."""
+"""Постоянное хранилище SQL для Job, истории проверок и ключей идемпотентности."""
 
 from __future__ import annotations
 
@@ -137,15 +137,19 @@ class _UtcScheduleSource:
         ]
 
 
-class _SqliteJob(Job):
-    """Обёртка над доменным Job, выполняющая переходы атомарно в SQLite."""
+class SqlConnection(Protocol):
+    def execute(self, query: str, params: tuple = ()) -> Any: ...
+
+
+class _StoredJob(Job):
+    """Обёртка над доменным Job, выполняющая переходы атомарно в БД."""
 
     def __init__(
         self,
         params: ToolParams,
         *,
         required_checks: tuple[str, ...],
-        repo: SqliteJobRepository,
+        repo: SqlJobRepository,
         status: str = "REQUESTED",
         history: tuple[ToolResult, ...] = (),
     ) -> None:
@@ -164,86 +168,21 @@ class _SqliteJob(Job):
         self._repo._transition_job(self, status, checks=checks, now=now)
 
 
-class SqliteJobRepository:
-    """Хранилище Job, истории проверок, помещений и ключей идемпотентности в SQLite.
+class SqlJobRepository:
+    """Общие запросы для SQLite и PostgreSQL."""
 
-    Схема БД должна быть предварительно создана через apply_migrations / apply_migrations_to_path.
-    """
-
-    def __init__(
-        self,
-        db_path: str | Path,
-        *,
-        required_checks: tuple[str, ...] = BOOKING_CHECKS,
-    ) -> None:
-        self._db_path = Path(db_path)
+    def __init__(self, required_checks=BOOKING_CHECKS):
         self._required_checks = tuple(required_checks)
         self._local = threading.local()
 
-    @property
-    def db_path(self) -> Path:
-        return self._db_path
+    def _connect(self):
+        raise NotImplementedError
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        active = getattr(self._local, "conn", None)
-        if active is not None:
-            yield active
-            return
-        conn = sqlite3.connect(str(self._db_path), timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 30000")
-            yield conn
-        finally:
-            conn.close()
+    def _write_transaction(self):
+        raise NotImplementedError
 
-    @contextmanager
-    def _read_transaction(self) -> Iterator[sqlite3.Connection]:
-        """Открывает единый согласованный снимок чтения (BEGIN ... COMMIT)."""
-        active = getattr(self._local, "conn", None)
-        if active is not None:
-            yield active
-            return
-        with self._connect() as conn:
-            conn.execute("BEGIN")
-            self._local.conn = conn
-            self._local.in_write_tx = False
-            try:
-                yield conn
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            finally:
-                self._local.conn = None
-
-    @contextmanager
-    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        """Открывает транзакцию записи BEGIN IMMEDIATE или присоединяется к уже открытой."""
-        active = getattr(self._local, "conn", None)
-        if active is not None:
-            if not getattr(self._local, "in_write_tx", False):
-                raise RuntimeError("Нельзя открыть транзакцию записи внутри транзакции чтения")
-            yield active
-            return
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._local.conn = conn
-            self._local.in_write_tx = True
-            try:
-                yield conn
-                conn.execute("COMMIT")
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            finally:
-                self._local.conn = None
-                self._local.in_write_tx = False
+    def _read_transaction(self):
+        raise NotImplementedError
 
     # --- Работа с каталогом помещений ---
 
@@ -338,7 +277,7 @@ class SqliteJobRepository:
                     now_key,
                 ),
             )
-            return _SqliteJob(
+            return _StoredJob(
                 params,
                 required_checks=self._required_checks,
                 repo=self,
@@ -370,7 +309,7 @@ class SqliteJobRepository:
             if exclude_job_id is None:
                 row = conn.execute(
                     """
-                    SELECT COUNT(*) FROM jobs
+                    SELECT COUNT(*) AS total FROM jobs
                     WHERE user_id = ? AND status IN ('REQUESTED', 'CONFIRMED')
                     """,
                     (user_id,),
@@ -378,12 +317,12 @@ class SqliteJobRepository:
             else:
                 row = conn.execute(
                     """
-                    SELECT COUNT(*) FROM jobs
+                    SELECT COUNT(*) AS total FROM jobs
                     WHERE user_id = ? AND job_id != ? AND status IN ('REQUESTED', 'CONFIRMED')
                     """,
                     (user_id, exclude_job_id),
                 ).fetchone()
-            return int(row[0]) if row is not None else 0
+            return int(row["total"]) if row is not None else 0
 
     def get_bookings_for_space(self, space_id: str) -> list[BookingSlot]:
         with self._connect() as conn:
@@ -413,14 +352,14 @@ class SqliteJobRepository:
 
     def _transition_job(
         self,
-        job: _SqliteJob,
+        job: _StoredJob,
         status: str,
         *,
         checks: tuple[ToolResult, ...] = (),
         now: datetime | None = None,
     ) -> None:
         """Выполняет валидацию перехода, проверку пересечений (при CONFIRMED),
-        обновление статуса Job и запись истории проверок в одной транзакции SQLite.
+        обновление статуса Job и запись истории проверок в одной транзакции SQL.
         """
         with self._write_transaction() as conn:
             db_job = self._load_job(conn, job.job_id)
@@ -432,7 +371,7 @@ class SqliteJobRepository:
             job._history = db_job._history
 
             # Проверяем все правила переходов строго через доменный класс Job (без дублирования логики)
-            probe = _SqliteJob(
+            probe = _StoredJob(
                 db_job.params,
                 required_checks=db_job._required_checks,
                 repo=self,
@@ -441,7 +380,7 @@ class SqliteJobRepository:
             )
             Job.transition(probe, status, checks=checks, now=now)
 
-            # При подтверждении брони атомарно проверяем пересечения внутри BEGIN IMMEDIATE
+            # При подтверждении брони атомарно проверяем пересечения внутри транзакции
             if status == "CONFIRMED":
                 conflict_row = conn.execute(
                     """
@@ -522,7 +461,7 @@ class SqliteJobRepository:
         job._status = probe._status
         job._history = probe._history
 
-    def _load_job(self, conn: sqlite3.Connection, job_id: str) -> _SqliteJob | None:
+    def _load_job(self, conn: SqlConnection, job_id: str) -> _StoredJob | None:
         row = conn.execute(
             """
             SELECT job_id, user_id, role, space_id, space_category,
@@ -566,7 +505,7 @@ class SqliteJobRepository:
             )
             for item in history_rows
         )
-        return _SqliteJob(
+        return _StoredJob(
             params,
             required_checks=required_checks,
             repo=self,
@@ -590,7 +529,7 @@ class SqliteJobRepository:
         """Атомарно проверяет Idempotency-Key, выполняет action() и сохраняет снимок ответа.
 
         Вся цепочка (проверка ключа, создание/переход Job, запись истории проверок и
-        фиксация HTTP-ответа) выполняется в одной транзакции BEGIN IMMEDIATE:
+        фиксация HTTP-ответа) выполняется в одной транзакции записи:
         - параллельный повтор с тем же ключом ожидает завершения и получает прежний результат
           без повторного запуска проверок (replayed=True);
         - повтор с другим payload_hash/operation/resource выбрасывает PayloadMismatch (409);
@@ -726,7 +665,7 @@ class SqliteJobRepository:
 
     def _load_idempotency_record(
         self,
-        conn: sqlite3.Connection,
+        conn: SqlConnection,
         user_id: str,
         idempotency_key: str,
     ) -> IdempotencyRecord | None:
@@ -754,17 +693,98 @@ class SqliteJobRepository:
         )
 
 
-class SqliteBookingService:
-    """Сборка сценария создания брони (UC-02) поверх SqliteJobRepository."""
+class SqliteJobRepository(SqlJobRepository):
+    """Хранилище Job, истории проверок, помещений и ключей идемпотентности в SQLite.
+
+    Схема БД должна быть предварительно создана через apply_migrations / apply_migrations_to_path.
+    """
 
     def __init__(
         self,
         db_path: str | Path,
+        *,
+        required_checks: tuple[str, ...] = BOOKING_CHECKS,
+    ) -> None:
+        self._db_path = Path(db_path)
+        super().__init__(required_checks)
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        conn = sqlite3.connect(str(self._db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Открывает единый согласованный снимок чтения (BEGIN ... COMMIT)."""
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            self._local.conn = conn
+            self._local.in_write_tx = False
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                self._local.conn = None
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Открывает транзакцию записи BEGIN IMMEDIATE или присоединяется к уже открытой."""
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            if not getattr(self._local, "in_write_tx", False):
+                raise RuntimeError("Нельзя открыть транзакцию записи внутри транзакции чтения")
+            yield active
+            return
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._local.conn = conn
+            self._local.in_write_tx = True
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                self._local.conn = None
+                self._local.in_write_tx = False
+
+
+class SqlBookingService:
+    """Сборка сценария создания брони (UC-02) поверх SqlJobRepository."""
+
+    def __init__(
+        self,
+        repository: SqlJobRepository,
         clock: Clock,
         *,
         schedule: ScheduleSource | None = None,
     ) -> None:
-        self._jobs = SqliteJobRepository(db_path)
+        self._jobs = repository
         registry = Registry(
             {
                 "access_rights": AccessRightsTool(),
@@ -778,7 +798,7 @@ class SqliteBookingService:
         self._dispatcher = Dispatcher(registry.resolve, BOOKING_CHECKS)
 
     @property
-    def repository(self) -> SqliteJobRepository:
+    def repository(self) -> SqlJobRepository:
         return self._jobs
 
     def create(self, fields: Mapping[str, object]) -> Job:
@@ -795,7 +815,7 @@ class SqliteBookingService:
         operation: str = "create_job",
         target_resource_id: str = "",
     ) -> tuple[IdempotencyRecord, bool]:
-        """Выполняет создание брони и фиксацию снимка HTTP-ответа в одной транзакции SQLite."""
+        """Выполняет создание брони и фиксацию снимка HTTP-ответа в одной транзакции SQL."""
 
         def _action() -> tuple[str | None, int, dict[str, Any]]:
             job = self.create(fields)
@@ -810,3 +830,8 @@ class SqliteBookingService:
             payload_hash=payload_hash,
             action=_action,
         )
+
+
+class SqliteBookingService(SqlBookingService):
+    def __init__(self, db_path: str | Path, clock: Clock, *, schedule=None):
+        super().__init__(SqliteJobRepository(db_path), clock, schedule=schedule)

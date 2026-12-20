@@ -2,6 +2,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import re
 import ssl
 from urllib.parse import urlsplit
@@ -16,7 +17,7 @@ from .schedule_adapter import (
     DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
     HttpScheduleAdapter,
 )
-from .storage import apply_migrations_to_path
+from .storage import migrate_database
 
 
 def unique_object(pairs):
@@ -106,7 +107,7 @@ class BookingHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db", required=True)
+    parser.add_argument("--db", default=os.getenv("DATABASE_URL"))
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--gateway-ca", required=True)
@@ -118,10 +119,12 @@ def main():
         "--schedule-total-timeout", type=float, default=DEFAULT_SCHEDULE_TOTAL_TIMEOUT_SECONDS,
     )
     args = parser.parse_args()
+    if not args.db:
+        parser.error("Provide --db or DATABASE_URL")
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.gateway_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_cert_chain(args.cert, args.key)
-    apply_migrations_to_path(args.db)
+    migrate_database(args.db)
     with ThreadingHTTPServer((args.host, args.port), BookingHandler) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         server.api = create_booking_api(
