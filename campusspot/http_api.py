@@ -35,6 +35,10 @@ def unique_object(pairs):
 
 
 def _detect_operation(method: str, path: str) -> str:
+    if method == "GET" and path == "/live":
+        return "liveness"
+    if method == "GET" and path == "/ready":
+        return "readiness"
     if path == "/jobs" and method == "POST":
         return "create_job"
     match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
@@ -76,19 +80,22 @@ class BookingHandler(BaseHTTPRequestHandler):
 
         with request_context(correlation_id):
             try:
-                context = extract_gateway_context(headers)
                 if path == "/jobs" and self.command == "POST":
+                    context = extract_gateway_context(headers)
                     key = validate_idempotency_key(headers)
                     status, body = self.server.api.create(
                         context.user_id, context.role, key, self.read_body()
                     )
                 else:
                     match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
-                    if self.command != "GET" or not match:
+                    if self.command == "GET" and match:
+                        context = extract_gateway_context(headers)
+                        status, body = self.server.api.read(
+                            context.user_id, match[1], result=bool(match[2])
+                        )
+                    else:
+                        extract_gateway_context(headers)
                         raise RouteNotFoundError()
-                    status, body = self.server.api.read(
-                        context.user_id, match[1], result=bool(match[2])
-                    )
             except Exception as exc:
                 error = map_exception_to_error(exc, correlation_id=correlation_id)
                 status, body = error.to_status_and_body()
