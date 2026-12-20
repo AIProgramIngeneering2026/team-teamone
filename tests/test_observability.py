@@ -468,3 +468,22 @@ def test_detect_operation_recognizes_health_and_business_routes() -> None:
     assert _detect_operation("GET", "/jobs/job-1/result") == "read_job_result"
     assert _detect_operation("POST", "/live") == "unknown"
     assert _detect_operation("GET", "/other") == "unknown"
+
+def test_sanitize_normalizes_hyphenated_keys_and_resolve_handles_iterator() -> None:
+    sanitized = sanitize_log_data(
+        {
+            "api-key": "LEAK_API",
+            "private-key": "LEAK_PRIV",
+            "X-Api-Key": "LEAK_HEADER",
+            "raw-body": "LEAK_BODY",
+        }
+    )
+    assert sanitized == {
+        "api-key": "[REDACTED]",
+        "private-key": "[REDACTED]",
+        "X-Api-Key": "[REDACTED]",
+        "raw-body": "[REDACTED]",
+    }
+
+    one_shot_headers = iter([("X-Request-ID", "iter-req-99")])
+    assert resolve_correlation_id(one_shot_headers) == "iter-req-99"
