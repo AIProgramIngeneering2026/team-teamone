@@ -51,5 +51,8 @@ def test_operator_decision_is_separated_from_agent_output() -> None:
     decision_req = schemas["OperatorDecisionRequest"]
     assert decision_req["additionalProperties"] is False
     assert set(decision_req["required"]) == {"proposal_id", "decision", "comment"}
-    assert decision_req["properties"]["decision"]["enum"] == ["accept", "reject"]
+    assert decision_req["properties"]["decision"] == {
+        "$ref": "#/components/schemas/OperatorDecisionChoice"
+    }
+    assert schemas["OperatorDecisionChoice"]["enum"] == ["accept", "reject"]
     assert decision_req["properties"]["comment"]["minLength"] >= 1
