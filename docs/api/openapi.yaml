@@ -439,6 +439,101 @@ paths:
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         default: {$ref: '#/components/responses/UnexpectedError'}
 
+  /jobs/{id}/proposal:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - $ref: '#/components/parameters/UserRole'
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: analyzeJob
+      summary: Запросить предложение агента по завершённой брони (Практика 8)
+      description: |
+        Доступно только роли admin для завершённых заявок (CONFIRMED, CANCELLED,
+        USED, EXPIRED). Для REQUESTED возвращает 409 JOB_NOT_COMPLETED до вызова
+        агента. Для одной завершённой заявки хранится одно проверенное предложение:
+        повторный или конкурентный запрос возвращает ту же запись (200 OK).
+        Операция не изменяет статус Job и не запускает внешние проверки бронирования.
+      responses:
+        '200':
+          description: Возвращено ранее сохранённое предложение для этой заявки.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProposalRecord'}
+        '201':
+          description: Предложение проверено и сохранено со статусом PENDING_DECISION.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProposalRecord'}
+        '403': {$ref: '#/components/responses/AccessDenied'}
+        '404': {$ref: '#/components/responses/JobNotFound'}
+        '409': {$ref: '#/components/responses/JobNotCompleted'}
+        '502': {$ref: '#/components/responses/AdvisorInvalidResponse'}
+        '504': {$ref: '#/components/responses/AdvisorTimeout'}
+        default: {$ref: '#/components/responses/UnexpectedError'}
+    get:
+      operationId: getJobProposal
+      summary: Получить предложение агента и решение оператора (Практика 8)
+      description: |
+        Доступно только роли admin. Возвращает сохранённое предложение и текущее
+        решение оператора (null, если решение ещё не принято). Обычное чтение
+        заявки и этот запрос не запускают анализ агентом.
+      responses:
+        '200':
+          description: Сохранённое предложение и решение оператора.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProposalRecord'}
+        '403': {$ref: '#/components/responses/AccessDenied'}
+        '404': {$ref: '#/components/responses/ProposalOrJobNotFound'}
+        default: {$ref: '#/components/responses/UnexpectedError'}
+
+  /jobs/{id}/proposal/decision:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - $ref: '#/components/parameters/UserRole'
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: decideJobProposal
+      summary: Зафиксировать решение оператора по предложению (Практика 8)
+      description: |
+        Доступно только роли admin. Оператор указывает proposal_id, выбор
+        (accept или reject) и обязательный непустой комментарий. Сервис сохраняет
+        решение отдельно от ответа агента и фиксирует серверное время decided_at.
+        Первое решение окончательно: повтор с тем же выбором и комментарием
+        возвращает сохранённую запись и исходное decided_at, а попытка изменить
+        выбор или комментарий даёт 409 DECISION_CONFLICT. Принятие решения не
+        выполняет предложенное действие и не меняет исход Job.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OperatorDecisionRequest'}
+            example:
+              proposal_id: prop-9f2a1c4b
+              decision: accept
+              comment: Предложу преподавателю свободную аудиторию ROOM-204.
+      responses:
+        '200':
+          description: Решение оператора сохранено (или возвращено при точном повторе).
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProposalRecord'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/AccessDenied'}
+        '404': {$ref: '#/components/responses/ProposalOrJobNotFound'}
+        '409': {$ref: '#/components/responses/DecisionConflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        default: {$ref: '#/components/responses/UnexpectedError'}
+
 components:
   headers:
     NoStore:
@@ -608,6 +703,88 @@ components:
           code: {enum: [VALIDATION_ERROR, INVALID_NEW_TIME]}
       then:
         required: [errors]
+    ProposalAction:
+      type: string
+      enum:
+        - offer_alternative_space
+        - verify_external_schedule
+        - explain_access_policy
+        - no_action_needed
+        - manual_review
+    ProposalStatus:
+      type: string
+      enum: [PENDING_DECISION, ACCEPTED, REJECTED]
+    EvidenceField:
+      type: string
+      enum:
+        - job_id
+        - job_status
+        - space_id
+        - space_category
+        - role
+        - start_time
+        - end_time
+        - failed_tool
+        - error_code
+        - checks_passed
+        - checks_total
+    EvidenceItem:
+      type: object
+      additionalProperties: false
+      required: [field, value]
+      properties:
+        field: {$ref: '#/components/schemas/EvidenceField'}
+        value:
+          type: [string, integer, 'null']
+    AgentAdvice:
+      type: object
+      additionalProperties: false
+      required: [action, reason, evidence, confidence]
+      properties:
+        action: {$ref: '#/components/schemas/ProposalAction'}
+        reason: {type: string, minLength: 1, maxLength: 500}
+        evidence:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/EvidenceItem'}
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+    OperatorDecisionChoice:
+      type: string
+      enum: [accept, reject]
+    OperatorDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [proposal_id, decision, comment]
+      properties:
+        proposal_id: {$ref: '#/components/schemas/Identifier'}
+        decision: {$ref: '#/components/schemas/OperatorDecisionChoice'}
+        comment: {type: string, minLength: 1, maxLength: 500}
+    OperatorDecision:
+      type: object
+      additionalProperties: false
+      required: [decision, comment, decided_by, decided_at]
+      properties:
+        decision: {$ref: '#/components/schemas/OperatorDecisionChoice'}
+        comment: {type: string, minLength: 1, maxLength: 500}
+        decided_by: {$ref: '#/components/schemas/Identifier'}
+        decided_at: {$ref: '#/components/schemas/Timestamp'}
+    ProposalRecord:
+      type: object
+      additionalProperties: false
+      required: [proposal_id, job_id, status, created_at, agent_output, operator_decision]
+      properties:
+        proposal_id: {$ref: '#/components/schemas/Identifier'}
+        job_id: {$ref: '#/components/schemas/Identifier'}
+        status: {$ref: '#/components/schemas/ProposalStatus'}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        agent_output: {$ref: '#/components/schemas/AgentAdvice'}
+        operator_decision:
+          oneOf:
+            - $ref: '#/components/schemas/OperatorDecision'
+            - type: 'null'
 
   responses:
     UsedJob:
@@ -805,6 +982,50 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
           example: {code: INTERNAL_ERROR, message: Не удалось обработать запрос., correlation_id: req-54}
+    ProposalOrJobNotFound:
+      description: Заявка не найдена (JOB_NOT_FOUND) или предложение для неё ещё не создано / не совпадает (PROPOSAL_NOT_FOUND).
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples:
+            jobNotFound:
+              value: {code: JOB_NOT_FOUND, message: Бронь не найдена., correlation_id: req-71}
+            proposalNotFound:
+              value: {code: PROPOSAL_NOT_FOUND, message: Предложение не найдено., correlation_id: req-72}
+    JobNotCompleted:
+      description: JOB_NOT_COMPLETED — анализ доступен только после завершения заявки.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: JOB_NOT_COMPLETED, message: Заявка ещё выполняется., correlation_id: req-73}
+    DecisionConflict:
+      description: DECISION_CONFLICT — решение по предложению уже зафиксировано с другими параметрами.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: DECISION_CONFLICT, message: Решение по этому предложению уже принято., correlation_id: req-74}
+    AdvisorInvalidResponse:
+      description: ADVISOR_INVALID_RESPONSE — ответ агента не прошёл проверку контракта и не сохранён.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: ADVISOR_INVALID_RESPONSE, message: Некорректный ответ агента., correlation_id: req-75}
+    AdvisorTimeout:
+      description: ADVISOR_TIMEOUT — превышено время ожидания ответа агента.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: ADVISOR_TIMEOUT, message: Агент не ответил вовремя., correlation_id: req-76}
 
   examples:
     ConfirmedJob:
