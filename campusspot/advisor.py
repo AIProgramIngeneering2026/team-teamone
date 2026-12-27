@@ -12,10 +12,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
+from contextvars import copy_context
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import timezone
 import logging
+from math import isfinite
+from threading import BoundedSemaphore, Thread, TIMEOUT_MAX
+from time import monotonic
 from typing import Any
 
 from .job import Job
@@ -29,6 +33,10 @@ REDACTED_USER_ID = "redacted"
 
 ADVISOR_TIMEOUT_SECONDS = 2.0
 MAX_REASON_LENGTH = 500
+_MAX_IN_FLIGHT_ADVISOR_CALLS = 16
+_DEFAULT_IN_FLIGHT = BoundedSemaphore(_MAX_IN_FLIGHT_ADVISOR_CALLS)
+
+COMPLETED_JOB_STATUSES = frozenset({"CONFIRMED", "CANCELLED", "USED", "EXPIRED"})
 
 # Закрытый перечень допустимых рекомендаций (docs/proposal-contract.md).
 PROPOSAL_ACTIONS = frozenset(
@@ -76,6 +84,12 @@ _POLICY_CODES = frozenset(
 )
 
 
+class JobNotCompletedError(ValueError):
+    """Анализ запрошен для заявки, которая ещё выполняется."""
+
+    code = "JOB_NOT_COMPLETED"
+
+
 class AdvisorTimeoutError(Exception):
     """Mock-агент не ответил в пределах отведённого времени."""
 
@@ -108,6 +122,17 @@ class AgentAdvice:
             "evidence": [dict(item) for item in self.evidence],
             "confidence": self.confidence,
         }
+
+
+def _validate_timeout(timeout_seconds: float) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not isfinite(timeout_seconds)
+        or not (0 < timeout_seconds <= TIMEOUT_MAX)
+    ):
+        raise ValueError("таймаут агента должен быть положительным конечным числом")
+    return float(timeout_seconds)
 
 
 def build_advisor_context(job: Job) -> dict[str, Any]:
@@ -155,14 +180,8 @@ def build_advisor_params(job: Job) -> ToolParams:
 
 
 def _values_match(expected: Any, actual: Any) -> bool:
-    """Сравнить факт из evidence со входом с учётом типа (bool не равен 1)."""
-    if isinstance(expected, bool) or isinstance(actual, bool):
-        return isinstance(expected, bool) and isinstance(actual, bool) and expected == actual
-    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
-        return expected == actual
-    if type(expected) is not type(actual):
-        return False
-    return expected == actual
+    """Сравнить факт из evidence со входом с точным совпадением типа (bool и float не равны int)."""
+    return type(expected) is type(actual) and expected == actual
 
 
 def validate_agent_advice(
@@ -202,7 +221,11 @@ def validate_agent_advice(
         raise InvalidAdvisorResponse("обоснование агента превышает допустимую длину")
 
     confidence = details["confidence"]
-    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not isfinite(confidence)
+    ):
         raise InvalidAdvisorResponse("уверенность агента должна быть числом")
     if not 0 <= confidence <= 1:
         raise InvalidAdvisorResponse("уверенность агента вне диапазона [0, 1]")
@@ -331,22 +354,43 @@ def call_advisor_tool(
     params: ToolParams,
     *,
     timeout_seconds: float = ADVISOR_TIMEOUT_SECONDS,
+    semaphore: BoundedSemaphore | None = None,
 ) -> ToolResult:
-    """Вызвать агента с ограниченным ожиданием.
+    """Вызвать агента в daemon-потоке с неблокирующим таймаутом и лимитом параллельности.
 
     Таймаут или исключение инструмента превращаются в ``AdvisorTimeoutError``
     и ``InvalidAdvisorResponse`` соответственно, чтобы вызывающий код мог
     вернуть предусмотренную ошибку, ничего не сохраняя.
     """
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(tool.execute, params)
+    timeout = _validate_timeout(timeout_seconds)
+    sem = semaphore if semaphore is not None else _DEFAULT_IN_FLIGHT
+    deadline = monotonic() + timeout
+    if not sem.acquire(timeout=timeout):
+        raise AdvisorTimeoutError("агент не ответил вовремя")
+
+    future: Future[ToolResult] = Future()
+    ctx = copy_context()
+
+    def run_tool() -> None:
         try:
-            result = future.result(timeout=timeout_seconds)
-        except FuturesTimeoutError:
-            future.cancel()
-            raise AdvisorTimeoutError("агент не ответил вовремя") from None
-        except Exception as exc:  # инструмент упал — ответ не может считаться валидным
-            raise InvalidAdvisorResponse("инструмент агента завершился ошибкой") from exc
+            future.set_result(tool.execute(params))
+        except Exception as exc:
+            future.set_exception(exc)
+        finally:
+            sem.release()
+
+    try:
+        Thread(target=ctx.run, args=(run_tool,), name="booking-advisor", daemon=True).start()
+    except RuntimeError as exc:
+        sem.release()
+        raise InvalidAdvisorResponse("не удалось запустить инструмент агента") from exc
+
+    try:
+        result = future.result(timeout=max(0.0, deadline - monotonic()))
+    except FuturesTimeoutError:
+        raise AdvisorTimeoutError("агент не ответил вовремя") from None
+    except Exception as exc:  # инструмент упал — ответ не может считаться валидным
+        raise InvalidAdvisorResponse("инструмент агента завершился ошибкой") from exc
 
     if not isinstance(result, ToolResult) or result.tool_name != ADVISOR_TOOL_NAME:
         raise InvalidAdvisorResponse("инструмент вернул результат другого агента")
@@ -356,18 +400,25 @@ def call_advisor_tool(
 
 
 class BookingAdvisorService:
-    """Анализ завершённой Job: контекст → Tool → проверка → AgentAdvice."""
+    """Анализ завершённой Job: проверка статуса → контекст → Tool → проверка → AgentAdvice."""
 
     def __init__(self, tool: Tool, *, timeout_seconds: float = ADVISOR_TIMEOUT_SECONDS) -> None:
         self._tool = tool
-        self._timeout_seconds = timeout_seconds
+        self._timeout_seconds = _validate_timeout(timeout_seconds)
+        self._in_flight = BoundedSemaphore(_MAX_IN_FLIGHT_ADVISOR_CALLS)
 
     def analyze(self, job: Job) -> AgentAdvice:
+        if job.status not in COMPLETED_JOB_STATUSES:
+            raise JobNotCompletedError("анализ доступен только для завершённой заявки")
+
         params = build_advisor_params(job)
         context = params.extra[ADVISOR_CONTEXT_KEY]
         try:
             result = call_advisor_tool(
-                self._tool, params, timeout_seconds=self._timeout_seconds
+                self._tool,
+                params,
+                timeout_seconds=self._timeout_seconds,
+                semaphore=self._in_flight,
             )
             return validate_agent_advice(result.details, context)
         except AdvisorTimeoutError:
