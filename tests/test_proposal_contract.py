@@ -13,8 +13,13 @@ def test_proposal_api_paths_are_defined_in_openapi() -> None:
 
     assert "/jobs/{id}/proposal" in paths
     assert {"post", "get"} <= set(paths["/jobs/{id}/proposal"])
+    assert "requestBody" not in paths["/jobs/{id}/proposal"]["post"]
+
     assert "/jobs/{id}/proposal/decision" in paths
-    assert "post" in paths["/jobs/{id}/proposal/decision"]
+    decision_post = paths["/jobs/{id}/proposal/decision"]["post"]
+    assert decision_post["responses"]["400"] == {
+        "$ref": "#/components/responses/ProposalBadRequest"
+    }
 
 
 def test_agent_advice_schema_enforces_closed_actions_evidence_and_confidence() -> None:
@@ -30,6 +35,7 @@ def test_agent_advice_schema_enforces_closed_actions_evidence_and_confidence() -
     assert advice["additionalProperties"] is False
     assert set(advice["required"]) == {"action", "reason", "evidence", "confidence"}
     assert advice["properties"]["reason"]["minLength"] >= 1
+    assert advice["properties"]["reason"]["pattern"] == r"\S"
     assert advice["properties"]["evidence"]["minItems"] == 1
     assert advice["properties"]["confidence"]["minimum"] == 0
     assert advice["properties"]["confidence"]["maximum"] == 1
@@ -37,6 +43,9 @@ def test_agent_advice_schema_enforces_closed_actions_evidence_and_confidence() -
     evidence_item = schemas["EvidenceItem"]
     assert evidence_item["additionalProperties"] is False
     assert set(evidence_item["required"]) == {"field", "value"}
+
+    forbidden_fields = {"user_id", "token", "secret", "password", "authorization", "cookie"}
+    assert set(schemas["EvidenceField"]["enum"]).isdisjoint(forbidden_fields)
 
 
 def test_operator_decision_is_separated_from_agent_output() -> None:
@@ -56,3 +65,9 @@ def test_operator_decision_is_separated_from_agent_output() -> None:
     }
     assert schemas["OperatorDecisionChoice"]["enum"] == ["accept", "reject"]
     assert decision_req["properties"]["comment"]["minLength"] >= 1
+    assert decision_req["properties"]["comment"]["pattern"] == r"\S"
+
+    decision_saved = schemas["OperatorDecision"]
+    assert decision_saved["additionalProperties"] is False
+    assert set(decision_saved["required"]) == {"decision", "comment", "decided_by", "decided_at"}
+    assert decision_saved["properties"]["comment"]["pattern"] == r"\S"
