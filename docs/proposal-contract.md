@@ -47,10 +47,13 @@ Mock-агент возвращает `ToolResult(passed=True, tool_name="booking
 
 ### Обязательные инварианты ответа агента (`AgentAdvice`)
 * `action` — строго одно из 5 значений списка выше.
-* `reason` — непустая строка (`len(reason.strip()) >= 1`, не длиннее 500 символов).
+* `reason` — непустая строка с хотя бы одним непробельным символом (`len(reason.strip()) >= 1`, `pattern: '\S'`, не длиннее 500 символов).
 * `evidence` — непустой массив (`len >= 1`) объектов `{"field": "<ключ>", "value": <значение>}` без лишних полей; для **каждого** элемента ключ `field` должен присутствовать в `advisor_context`, а `value` должно точно совпадать с переданным значением (`advisor_context[field] == value` с учётом типа).
 * `confidence` — число (`int` или `float`, не `bool`) в диапазоне `0 <= confidence <= 1` включительно.
-* **Раздельное хранение:** ответ агента (`agent_output`) и решение человека (`operator_decision`) хранятся в разных таблицах (`job_proposals` и `proposal_decisions`) и возвращаются в отдельных полях ответа API. Даже при `confidence == 1.0` начальный статус предложения — `PENDING_DECISION`.
+* **Раздельное хранение и согласованность статуса:** ответ агента (`agent_output`) и решение человека (`operator_decision`) хранятся в разных таблицах (`job_proposals` и `proposal_decisions`) и возвращаются в отдельных полях ответа API. Даже при `confidence == 1.0` начальный статус предложения — `PENDING_DECISION`. В ответе `ProposalRecord` всегда выполняется инвариант:
+  * `status == "PENDING_DECISION"` ↔ `operator_decision == null`;
+  * `status == "ACCEPTED"` ↔ `operator_decision.decision == "accept"`;
+  * `status == "REJECTED"` ↔ `operator_decision.decision == "reject"`.
 
 ---
 
@@ -108,13 +111,13 @@ Mock-агент возвращает `ToolResult(passed=True, tool_name="booking
 
 ## 4. Операции HTTP API
 
-Все три операции доступны только роли `admin` (`X-User-Id` + `X-User-Role: admin` от доверенного mTLS-шлюза) и не изменяют исходную `Job`.
+Все три операции доступны только роли `admin` (`X-User-Id` + `X-User-Role: admin` от доверенного mTLS-шлюза), не требуют заголовка `Idempotency-Key` и не изменяют исходную `Job`.
 
 | Метод и путь | Назначение | Успешный статус | Основные ошибки |
 |---|---|---|---|
-| `POST /jobs/{id}/proposal` | Запросить анализ завершённой `Job` (или вернуть уже сохранённое предложение для этой попытки без повторного вызова агента) | `201 Created` (создано) / `200 OK` (уже существует) | `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `409 JOB_NOT_COMPLETED`, `502 ADVISOR_INVALID_RESPONSE`, `504 ADVISOR_TIMEOUT` |
-| `GET /jobs/{id}/proposal` | Прочитать сохранённое предложение и решение оператора (`operator_decision: null`, пока решение не принято) | `200 OK` | `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `404 PROPOSAL_NOT_FOUND` |
-| `POST /jobs/{id}/proposal/decision` | Зафиксировать окончательное решение оператора (`accept` / `reject`) с `proposal_id` и обязательным комментарием | `200 OK` | `400 VALIDATION_ERROR`, `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `404 PROPOSAL_NOT_FOUND`, `409 DECISION_CONFLICT` |
+| `POST /jobs/{id}/proposal` | Запросить анализ завершённой `Job` (или вернуть уже сохранённое предложение для этой попытки без повторного вызова агента). Тело запроса и `Content-Type: application/json` не требуются. | `201 Created` (создано) / `200 OK` (уже существует) | `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `409 JOB_NOT_COMPLETED`, `502 ADVISOR_INVALID_RESPONSE`, `504 ADVISOR_TIMEOUT` |
+| `GET /jobs/{id}/proposal` | Прочитать сохранённое предложение и решение оператора (`operator_decision: null`, пока решение не принято). | `200 OK` | `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `404 PROPOSAL_NOT_FOUND` |
+| `POST /jobs/{id}/proposal/decision` | Зафиксировать окончательное решение оператора (`accept` / `reject`) с `proposal_id` и обязательным комментарием (`Content-Type: application/json`). | `200 OK` | `400 VALIDATION_ERROR`, `403 ACCESS_DENIED`, `404 JOB_NOT_FOUND`, `404 PROPOSAL_NOT_FOUND`, `409 DECISION_CONFLICT` |
 
 ### Пример запроса решения оператора (`POST /jobs/job-402/proposal/decision`)
 
@@ -155,8 +158,9 @@ Mock-агент возвращает `ToolResult(passed=True, tool_name="booking
 
 ### Правила повтора и конфликтов для решения оператора
 * Пока предложение не создано (или передан неизвестный/чужой `proposal_id`), запись решения возвращает `404 PROPOSAL_NOT_FOUND`.
+* Поле `comment` обязано содержать хотя бы один непробельный символ (`len(comment.strip()) >= 1`, `pattern: '\S'`); пустая или состоящая из пробелов строка отклоняется с `400 VALIDATION_ERROR`.
 * Первое сохранённое решение окончательно; сервер фиксирует `decided_at` по своим часам.
-* Повторный запрос с теми же `proposal_id`, `decision` и `comment` (например, при потере ответа) возвращает `200 OK` с прежними данными и первоначальным `decided_at`.
+* Заголовок `Idempotency-Key` не требуется: повторный запрос с теми же `proposal_id`, `decision` и `comment` (например, при потере ответа) возвращает `200 OK` с прежними данными и первоначальным `decided_at`.
 * Попытка изменить `decision` или `comment` после сохранения возвращает `409 DECISION_CONFLICT`.
 
 ---
@@ -165,7 +169,7 @@ Mock-агент возвращает `ToolResult(passed=True, tool_name="booking
 
 | HTTP | Код | Когда возвращается |
 |---|---|---|
-| `400` | `VALIDATION_ERROR` | Пустой комментарий, недопустимое значение `decision`, лишние или отсутствующие поля тела |
+| `400` | `VALIDATION_ERROR` | Пустой или состоящий из пробелов `comment`, недопустимое значение `decision`, лишние или отсутствующие поля тела |
 | `403` | `ACCESS_DENIED` | Отсутствует/некорректен контекст шлюза или роль отлична от `admin` |
 | `404` | `JOB_NOT_FOUND` | Заявка с указанным `id` не найдена |
 | `404` | `PROPOSAL_NOT_FOUND` | Для `Job` ещё нет предложения либо переданный `proposal_id` не относится к этой `Job` |
