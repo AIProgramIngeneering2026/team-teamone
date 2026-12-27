@@ -11,14 +11,22 @@ from campusspot.advisor import (
     AdvisorTimeoutError,
     BookingAdvisorService,
     InvalidAdvisorResponse,
+    JobNotCompletedError,
     MockBookingAdvisorTool,
     build_advisor_context,
     build_advisor_params,
+    call_advisor_tool,
     validate_agent_advice,
 )
 from campusspot.booking import BookingService
 from campusspot.job import Job
 from campusspot.limit_check import FixedClock
+from campusspot.observability import (
+    get_correlation_id,
+    get_job_id,
+    job_context,
+    request_context,
+)
 from campusspot.tool_contract import ToolParams, ToolResult
 
 
@@ -207,6 +215,8 @@ def test_validate_accepts_confidence_bounds(confidence):
         pytest.param(valid_advice(reason="x" * 501), id="reason-too-long"),
         pytest.param(valid_advice(confidence=1.01), id="confidence-above-1"),
         pytest.param(valid_advice(confidence=-0.1), id="confidence-below-0"),
+        pytest.param(valid_advice(confidence=float("nan")), id="confidence-nan"),
+        pytest.param(valid_advice(confidence=float("inf")), id="confidence-inf"),
         pytest.param(valid_advice(confidence=True), id="confidence-bool"),
         pytest.param(valid_advice(confidence="0.9"), id="confidence-string"),
         pytest.param(valid_advice(evidence=[]), id="evidence-empty"),
@@ -221,6 +231,10 @@ def test_validate_accepts_confidence_bounds(confidence):
         pytest.param(
             valid_advice(evidence=[{"field": "checks_passed", "value": True}]),
             id="evidence-bool-mismatch",
+        ),
+        pytest.param(
+            valid_advice(evidence=[{"field": "checks_passed", "value": 2.0}]),
+            id="evidence-float-mismatch",
         ),
         pytest.param(
             valid_advice(
@@ -255,7 +269,7 @@ def test_validate_rejects_operator_decision_injection(forbidden):
         validate_agent_advice(advice, valid_context())
 
 
-# --- Сервис анализа: таймаут, падение и подмена ---
+# --- Сервис анализа: таймаут, статус, падение и подмена ---
 
 
 class StubTool:
@@ -306,6 +320,27 @@ def test_service_returns_validated_advice():
     advice = BookingAdvisorService(tool).analyze(job)
     assert advice.action == "offer_alternative_space"
     assert tool.seen_params.user_id == "redacted"
+
+
+def test_service_rejects_in_progress_job_before_calling_tool():
+    in_progress_job = Job(make_params(), required_checks=("access_rights",))
+    assert in_progress_job.status == "REQUESTED"
+    tool = StubTool(ok_result())
+
+    with pytest.raises(JobNotCompletedError) as exc_info:
+        BookingAdvisorService(tool).analyze(in_progress_job)
+
+    assert exc_info.value.code == "JOB_NOT_COMPLETED"
+    assert tool.calls == 0
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -0.5, float("nan"), float("inf"), True])
+def test_invalid_timeout_raises_value_error(bad_timeout):
+    tool = MockBookingAdvisorTool()
+    with pytest.raises(ValueError):
+        BookingAdvisorService(tool, timeout_seconds=bad_timeout)
+    with pytest.raises(ValueError):
+        call_advisor_tool(tool, build_advisor_params(finished_job()), timeout_seconds=bad_timeout)
 
 
 def test_service_timeout_then_retry_succeeds():
@@ -377,8 +412,35 @@ def test_timeout_does_not_block_forever():
             release.wait(timeout=5)
             return ok_result()
 
+    started = time.monotonic()
     try:
         with pytest.raises(AdvisorTimeoutError):
             BookingAdvisorService(BlockingTool(), timeout_seconds=0.05).analyze(finished_job())
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5
     finally:
         release.set()
+
+
+def test_call_advisor_tool_preserves_observability_context():
+    seen: dict[str, str | None] = {}
+
+    class ContextCheckingTool:
+        name = "booking_advisor"
+
+        def execute(self, params):
+            seen["correlation_id"] = get_correlation_id()
+            seen["job_id"] = get_job_id()
+            return ok_result(
+                valid_advice(
+                    action="no_action_needed",
+                    evidence=[{"field": "job_status", "value": "CONFIRMED"}],
+                )
+            )
+
+    job = finished_job()
+    with request_context("req-advisor-ctx"), job_context(job.job_id):
+        advice = BookingAdvisorService(ContextCheckingTool()).analyze(job)
+
+    assert advice.action == "no_action_needed"
+    assert seen == {"correlation_id": "req-advisor-ctx", "job_id": job.job_id}
