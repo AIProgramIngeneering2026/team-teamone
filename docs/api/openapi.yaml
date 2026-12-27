@@ -449,8 +449,9 @@ paths:
       summary: Запросить предложение агента по завершённой брони (Практика 8)
       description: |
         Доступно только роли admin для завершённых заявок (CONFIRMED, CANCELLED,
-        USED, EXPIRED). Для REQUESTED возвращает 409 JOB_NOT_COMPLETED до вызова
-        агента. Для одной завершённой заявки хранится одно проверенное предложение:
+        USED, EXPIRED). Тело запроса, Content-Type и Idempotency-Key не требуются.
+        Для REQUESTED возвращает 409 JOB_NOT_COMPLETED до вызова агента.
+        Для одной завершённой заявки хранится одно проверенное предложение:
         повторный или конкурентный запрос возвращает ту же запись (200 OK).
         Операция не изменяет статус Job и не запускает внешние проверки бронирования.
       responses:
@@ -502,8 +503,10 @@ paths:
       operationId: decideJobProposal
       summary: Зафиксировать решение оператора по предложению (Практика 8)
       description: |
-        Доступно только роли admin. Оператор указывает proposal_id, выбор
-        (accept или reject) и обязательный непустой комментарий. Сервис сохраняет
+        Доступно только роли admin. Заголовок Idempotency-Key не требуется:
+        идемпотентность обеспечивается связкой proposal_id + (decision, comment).
+        Оператор указывает proposal_id, выбор (accept или reject) и обязательный
+        комментарий с хотя бы одним непробельным символом. Сервис сохраняет
         решение отдельно от ответа агента и фиксирует серверное время decided_at.
         Первое решение окончательно: повтор с тем же выбором и комментарием
         возвращает сохранённую запись и исходное decided_at, а попытка изменить
@@ -526,7 +529,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProposalRecord'}
-        '400': {$ref: '#/components/responses/BadRequest'}
+        '400': {$ref: '#/components/responses/ProposalBadRequest'}
         '403': {$ref: '#/components/responses/AccessDenied'}
         '404': {$ref: '#/components/responses/ProposalOrJobNotFound'}
         '409': {$ref: '#/components/responses/DecisionConflict'}
@@ -742,7 +745,7 @@ components:
       required: [action, reason, evidence, confidence]
       properties:
         action: {$ref: '#/components/schemas/ProposalAction'}
-        reason: {type: string, minLength: 1, maxLength: 500}
+        reason: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
         evidence:
           type: array
           minItems: 1
@@ -761,19 +764,22 @@ components:
       properties:
         proposal_id: {$ref: '#/components/schemas/Identifier'}
         decision: {$ref: '#/components/schemas/OperatorDecisionChoice'}
-        comment: {type: string, minLength: 1, maxLength: 500}
+        comment: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
     OperatorDecision:
       type: object
       additionalProperties: false
       required: [decision, comment, decided_by, decided_at]
       properties:
         decision: {$ref: '#/components/schemas/OperatorDecisionChoice'}
-        comment: {type: string, minLength: 1, maxLength: 500}
+        comment: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
         decided_by: {$ref: '#/components/schemas/Identifier'}
         decided_at: {$ref: '#/components/schemas/Timestamp'}
     ProposalRecord:
       type: object
       additionalProperties: false
+      description: |
+        Инвариант согласованности состояния: PENDING_DECISION всегда соответствует
+        operator_decision: null, ACCEPTED — decision: accept, REJECTED — decision: reject.
       required: [proposal_id, job_id, status, created_at, agent_output, operator_decision]
       properties:
         proposal_id: {$ref: '#/components/schemas/Identifier'}
@@ -982,6 +988,19 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
           example: {code: INTERNAL_ERROR, message: Не удалось обработать запрос., correlation_id: req-54}
+    ProposalBadRequest:
+      description: Некорректное тело запроса решения оператора (VALIDATION_ERROR). Idempotency-Key не требуется.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example:
+            code: VALIDATION_ERROR
+            message: Проверьте параметры решения оператора.
+            correlation_id: req-70
+            errors:
+              - {in: body, field: /comment, message: Комментарий не может быть пустым.}
     ProposalOrJobNotFound:
       description: Заявка не найдена (JOB_NOT_FOUND) или предложение для неё ещё не создано / не совпадает (PROPOSAL_NOT_FOUND).
       headers:
