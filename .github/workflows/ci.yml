@@ -37,5 +37,8 @@ jobs:
       - name: Run test suite
         run: python -m coverage run -m pytest -v
 
+      - name: Show mock audit trail (8.6)
+        run: python -m pytest -q -s -rs tests/test_agent_audit.py
+
       - name: Check coverage
         run: python -m coverage report
