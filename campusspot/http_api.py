@@ -34,6 +34,16 @@ def unique_object(pairs):
     return obj
 
 
+_JOB_PATH = re.compile(r"/jobs/([^/]{1,128})(/result|/proposal|/proposal/decision)?")
+_JOB_OPERATIONS = {
+    ("GET", None): "read_job",
+    ("GET", "/result"): "read_job_result",
+    ("POST", "/proposal"): "analyze_job",
+    ("GET", "/proposal"): "get_job_proposal",
+    ("POST", "/proposal/decision"): "decide_job_proposal",
+}
+
+
 def _detect_operation(method: str, path: str) -> str:
     if method == "GET" and path == "/live":
         return "liveness"
@@ -41,9 +51,9 @@ def _detect_operation(method: str, path: str) -> str:
         return "readiness"
     if path == "/jobs" and method == "POST":
         return "create_job"
-    match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
-    if method == "GET" and match:
-        return "read_job_result" if match[2] else "read_job"
+    match = _JOB_PATH.fullmatch(path)
+    if match:
+        return _JOB_OPERATIONS.get((method, match[2]), "unknown")
     return "unknown"
 
 
@@ -94,15 +104,21 @@ class BookingHandler(BaseHTTPRequestHandler):
                         context.user_id, context.role, key, self.read_body()
                     )
                 else:
-                    match = re.fullmatch(r"/jobs/([^/]{1,128})(/result)?", path)
-                    if self.command == "GET" and match:
-                        context = extract_gateway_context(headers)
-                        status, body = self.server.api.read(
-                            context.user_id, match[1], result=bool(match[2])
-                        )
-                    else:
-                        extract_gateway_context(headers)
+                    context = extract_gateway_context(headers)
+                    match = _JOB_PATH.fullmatch(path)
+                    if not match or operation == "unknown":
                         raise RouteNotFoundError()
+                    job_id = match[1]
+                    if operation == "analyze_job":
+                        status, body = self.server.api.analyze(context, job_id)
+                    elif operation == "get_job_proposal":
+                        status, body = self.server.api.read_proposal(context, job_id)
+                    elif operation == "decide_job_proposal":
+                        status, body = self.server.api.decide(context, job_id, self.read_body())
+                    else:
+                        status, body = self.server.api.read(
+                            context.user_id, job_id, result=operation == "read_job_result"
+                        )
             except Exception as exc:
                 error = map_exception_to_error(exc, correlation_id=correlation_id)
                 status, body = error.to_status_and_body()

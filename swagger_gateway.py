@@ -66,9 +66,12 @@ class SwaggerHandler(BaseHTTPRequestHandler):
                 return self.reply(200, INDEX, "text/html; charset=utf-8")
             if path in ASSETS:
                 return self.reply(200, (ROOT / path[1:]).read_bytes(), ASSETS[path])
-            if not re.fullmatch(r"/(live|ready|jobs/[^/]{1,128}(/result)?)", path):
+            if not re.fullmatch(r"/(live|ready|jobs/[^/]{1,128}(/result|/proposal)?)", path):
                 return self.send_error(404)
-        elif path == "/jobs":
+        elif re.fullmatch(r"/jobs/[^/]{1,128}/proposal", path):
+            if origin is None:
+                return self.send_error(403)
+        elif path == "/jobs" or re.fullmatch(r"/jobs/[^/]{1,128}/proposal/decision", path):
             if origin is None or self.headers.get_content_type() != "application/json":
                 return self.send_error(403)
             size = self.headers.get("Content-Length", "")
@@ -80,7 +83,7 @@ class SwaggerHandler(BaseHTTPRequestHandler):
         else:
             return self.send_error(404)
 
-        names = ("X-User-Id", "X-User-Role", "Idempotency-Key", "Content-Type")
+        names = ("X-User-Id", "X-User-Role", "Idempotency-Key", "Content-Type", "X-Correlation-ID")
         if any(len(self.headers.get_all(name, [])) > 1 for name in names):
             return self.send_error(400)
         headers = {name: self.headers[name] for name in names if name in self.headers}

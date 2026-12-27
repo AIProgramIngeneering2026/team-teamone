@@ -111,7 +111,9 @@ class SqliteStorageTests(unittest.TestCase):
         fresh_db = Path(self._tmp.name) / "empty.db"
 
         first_run = apply_migrations_to_path(fresh_db)
-        self.assertEqual(first_run, ["001_initial_schema.sql", "002_seed_spaces.sql"])
+        self.assertEqual(first_run, [
+            "001_initial_schema.sql", "002_seed_spaces.sql", "003_job_proposals.sql",
+        ])
 
         # Создаём запись и убеждаемся, что повторный прогон миграций её сохраняет
         service = SqliteBookingService(fresh_db, self.clock)
@@ -123,10 +125,7 @@ class SqliteStorageTests(unittest.TestCase):
 
         conn = sqlite3.connect(str(fresh_db))
         try:
-            self.assertEqual(
-                get_applied_migrations(conn),
-                ["001_initial_schema.sql", "002_seed_spaces.sql"],
-            )
+            self.assertEqual(get_applied_migrations(conn), first_run)
         finally:
             conn.close()
 

@@ -16,11 +16,16 @@ def transfer(source: Path, url: str):
         old.execute("BEGIN")
         migrate(url)
         with connect(url) as new:
-            new.execute("LOCK TABLE jobs, spaces, job_check_history, idempotency_keys IN EXCLUSIVE MODE")
+            new.execute("LOCK TABLE jobs, spaces, job_check_history, idempotency_keys, "
+                        "job_proposals, proposal_decisions IN EXCLUSIVE MODE")
             if new.execute("SELECT 1 FROM jobs UNION ALL SELECT 1 FROM idempotency_keys LIMIT 1").fetchone():
                 raise ValueError("Для переноса нужна пустая целевая БД")
 
-            for table in ("spaces", "jobs", "job_check_history", "idempotency_keys"):
+            tables = ["spaces", "jobs", "job_check_history", "idempotency_keys"]
+            # Снимки до миграции 003 ещё не содержат предложений.
+            if old.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_proposals'").fetchone():
+                tables.extend(["job_proposals", "proposal_decisions"])
+            for table in tables:
                 rows = old.execute(f"SELECT * FROM {table}")
                 columns = [field[0] for field in rows.description]
                 insert = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(

@@ -12,8 +12,10 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Protocol, cast
+from uuid import uuid4
 
 from ..access_rights import AccessRightsTool
+from ..advisor import AgentAdvice
 from ..booking import BOOKING_CHECKS
 from ..conflict_check import BookingSlot, ConflictCheckTool, ScheduleSlot, ScheduleSource
 from ..dispatcher import Dispatcher, PayloadMismatch, SlotConflict
@@ -187,8 +189,9 @@ class SqlJobRepository:
     @staticmethod
     def _check_schema(conn):
         conn.execute("""
-            SELECT j.job_id, s.space_id, h.seq, k.idempotency_key
-            FROM jobs j, spaces s, job_check_history h, idempotency_keys k
+            SELECT j.job_id, s.space_id, h.seq, k.idempotency_key, p.proposal_id, d.decision
+            FROM jobs j, spaces s, job_check_history h, idempotency_keys k,
+                 job_proposals p, proposal_decisions d
             WHERE 1 = 0
         """)
 
@@ -523,6 +526,68 @@ class SqlJobRepository:
             status=row["status"],
             history=history,
         )
+
+    # --- Предложение агента и окончательное решение оператора ---
+
+    @staticmethod
+    def _load_proposal(conn: SqlConnection, job_id: str) -> dict[str, Any] | None:
+        row = conn.execute("""
+            SELECT p.proposal_id, p.job_id, p.created_at, p.action, p.reason,
+                   p.evidence_json, p.confidence, d.decision, d.comment, d.decided_by, d.decided_at
+            FROM job_proposals p LEFT JOIN proposal_decisions d ON d.proposal_id = p.proposal_id
+            WHERE p.job_id = ?
+        """, (job_id,)).fetchone()
+        if row is None:
+            return None
+        decision = None
+        status = "PENDING_DECISION"
+        if row["decision"] is not None:
+            decision = {key: row[key] for key in ("decision", "comment", "decided_by", "decided_at")}
+            status = "ACCEPTED" if row["decision"] == "accept" else "REJECTED"
+        return {
+            "proposal_id": row["proposal_id"], "job_id": row["job_id"],
+            "created_at": row["created_at"], "status": status,
+            "agent_output": {
+                "action": row["action"], "reason": row["reason"],
+                "evidence": json.loads(row["evidence_json"]), "confidence": row["confidence"],
+            },
+            "operator_decision": decision,
+        }
+
+    def get_proposal(self, job_id: str) -> dict[str, Any] | None:
+        with self._read_transaction() as conn:
+            return self._load_proposal(conn, job_id)
+
+    def save_proposal(self, job_id: str, advice: AgentAdvice) -> tuple[dict[str, Any], bool]:
+        """При гонке возвращаем сохранённый совет победителя, включая его ID и время."""
+        proposal_id = uuid4().hex
+        with self._write_transaction() as conn:
+            conn.execute("""
+                INSERT INTO job_proposals
+                    (proposal_id, job_id, action, reason, evidence_json, confidence, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (job_id) DO NOTHING
+            """, (proposal_id, job_id, advice.action, advice.reason,
+                  json.dumps(advice.evidence), advice.confidence, _now_utc_key()))
+            record = self._load_proposal(conn, job_id)
+            assert record is not None
+            return record, record["proposal_id"] == proposal_id
+
+    def save_decision(
+        self, job_id: str, *, proposal_id: str, decision: str, comment: str, decided_by: str,
+    ) -> dict[str, Any] | None:
+        """Не перезаписываем первое решение и не связываем совет с чужой заявкой."""
+        with self._write_transaction() as conn:
+            conn.execute("""
+                INSERT INTO proposal_decisions (proposal_id, decision, comment, decided_by, decided_at)
+                SELECT proposal_id, ?, ?, ?, ? FROM job_proposals
+                WHERE job_id = ? AND proposal_id = ?
+                ON CONFLICT (proposal_id) DO NOTHING
+            """, (decision, comment, decided_by, _now_utc_key(), job_id, proposal_id))
+            record = self._load_proposal(conn, job_id)
+            if record is None or record["proposal_id"] != proposal_id:
+                return None
+            return record
 
     # --- Работа с ключами идемпотентности в БД (ADR-0002) ---
 
