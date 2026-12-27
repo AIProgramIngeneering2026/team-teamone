@@ -180,6 +180,32 @@ def configure_logging(level: str = "INFO", *, stream: Any = None) -> logging.Log
     return logger
 
 
+# Валидатор может включать в причину имена произвольных полей ответа Tool.
+# В журнал передаём только известную категорию, без исходного текста.
+_VALIDATION_REASONS = {
+    "недопустимые поля ответа агента": "unexpected_fields",
+    "отсутствуют обязательные поля ответа агента": "missing_fields",
+    "уверенность агента вне диапазона [0, 1]": "confidence_out_of_range",
+    "уверенность агента должна быть числом": "invalid_confidence",
+    "действие агента вне закрытого перечня": "invalid_action",
+    "значение evidence не совпадает со входными данными агента": "evidence_mismatch",
+    "evidence ссылается на поле вне переданного контекста": "unknown_evidence_field",
+}
+
+
+def _audit_fields(event: str, fields: dict[str, Any]) -> dict[str, Any]:
+    """Не сохраняем контекст Job, текст совета, документы и комментарии."""
+    if event in {"job_proposal", "proposal_decision"}:
+        return {"proposal_id": fields.get("proposal_id")}
+    if event == "advisor_analysis_failed":
+        if "validation_reason" not in fields:
+            return {}
+        reason = fields["validation_reason"]
+        category = reason.partition(":")[0] if isinstance(reason, str) else ""
+        return {"validation_reason": _VALIDATION_REASONS.get(category, "invalid_response")}
+    return fields
+
+
 def emit_event(
     event: str,
     *,
@@ -209,7 +235,7 @@ def emit_event(
         raw_payload["outcome"] = outcome
     if error_code is not None:
         raw_payload["error_code"] = error_code
-    for key, value in fields.items():
+    for key, value in _audit_fields(event, fields).items():
         if value is not None:
             raw_payload[key] = value
 

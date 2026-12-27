@@ -3,6 +3,48 @@
 **CampusSpot** — проект серверного API для бронирования коворкингов, зон проектной работы и свободных от занятий аудиторий университетского кампуса. Сейчас команда определяет границы первой версии и правила бронирования.
 
 
+## Журнал анализа и решения оператора (8.6)
+
+Для локальной проверки нужен Python 3.12. Команды для PowerShell из чистого клона
+(после слияния в `main` уберите `--branch feat/15-agent-audit`).
+
+```powershell
+git clone --branch feat/15-agent-audit https://github.com/AIProgramIngeneering2026/team-teamone.git
+cd team-teamone
+python -m venv .venv
+.\.venv\Scripts\python -m pip install pytest PyYAML coverage -r requirements.txt
+.\.venv\Scripts\python -m coverage run -m pytest -q -rs
+.\.venv\Scripts\python -m coverage report
+.\.venv\Scripts\python -m pytest -q -s -rs tests/test_agent_audit.py
+```
+
+Последняя команда выводит JSON-события. В CI шаг **Run test suite** запускает
+всю регрессию, включая новые тесты, а **Show mock audit trail (8.6)** показывает
+журнал. Для тестов PostgreSQL CI выставляет `PG_BIN` по `pg_config --bindir`.
+Локально без `PG_BIN` эти тесты пропускаются.
+
+В отдельной ветке 8.6 сценарий `test_mock_audit_events` проверяет формат и
+фильтрацию на имитации событий. После подключения HTTP API из [#67](https://github.com/AIProgramIngeneering2026/team-teamone/pull/67)
+та же команда автоматически запускает и `test_mock_http_audit` (до этого он
+помечен `SKIPPED`). Тест сам запускает локальный сервер с временной SQLite
+и mock-агентом. Ключи и внешняя LLM не требуются.
+
+Пример из HTTP-прогона с #67, показаны только значимые поля.
+У всех трёх записей `job_id=d1004a875be340849b5218d5c152e0b9`.
+
+| Событие | correlation_id | proposal_id | Результат |
+| --- | --- | --- | --- |
+| advisor_analysis_failed | req-bad | — | 502 ADVISOR_INVALID_RESPONSE, confidence_out_of_range |
+| job_proposal | req-analysis | 26a14ff1507445b19669d2143188a98c | 201 created |
+| proposal_decision | req-decision | 26a14ff1507445b19669d2143188a98c | 200 accept |
+
+Первый POST на `/jobs/{id}/proposal` отклонён из-за `confidence=1.01`.
+После перезапуска на той же БД штатный mock возвращает корректный совет.
+Оператор подтверждает его через POST на `/jobs/{id}/proposal/decision`.
+При каждом прогоне сервер генерирует новые ID заявки и предложения.
+В журнале нет комментария оператора, текста документов, cookie и строки запроса.
+Имена неизвестных полей ответа заменяются общей категорией `unexpected_fields`.
+
 ## Запуск в Docker (7.5)
 
 Из корня чистого клона с Docker Compose v2.20+ и Linux-контейнерами выполните одну команду.

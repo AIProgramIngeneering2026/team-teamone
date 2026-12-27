@@ -160,6 +160,11 @@ class BookingHandler(BaseHTTPRequestHandler):
 
     do_GET = do_POST = dispatch
 
+    def log_request(self, code="-", size="-"):
+        # Стандартный access log печатает URL вместе с секретами из query.
+        # Статус и длительность уже есть в http_request_finished.
+        pass
+
     def send_error(self, code, message=None, explain=None):
         if code == 501:
             self.dispatch()
