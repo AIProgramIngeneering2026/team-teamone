@@ -1,58 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import datetime, timezone
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
-import json
 from pathlib import Path
 import sqlite3
-from threading import Thread
 from unittest.mock import Mock
 
 import pytest
 import yaml
 
 from campusspot.api.errors import ExternalScheduleUnavailableError
-from campusspot.http_api import BookingHandler
-from campusspot.job_api import BookingAPI
-from campusspot.limit_check import FixedClock
 from campusspot.storage.migrations import apply_migrations_to_path, get_applied_migrations
-
-BODY = {"space_id": "CW-10", "start_time": "2030-01-01T09:00:00Z",
-        "end_time": "2030-01-01T10:00:00Z"}
-HEADERS = {"X-User-Id": "alice", "X-User-Role": "student",
-           "Content-Type": "application/json", "Idempotency-Key": "booking-1"}
-
-
-@contextmanager
-def running(db, *, schedule=None):
-    clock = FixedClock(datetime(2029, 1, 1, tzinfo=timezone.utc))
-    apply_migrations_to_path(db)
-    with ThreadingHTTPServer(("127.0.0.1", 0), BookingHandler) as server:
-        server.api = BookingAPI(db, clock=clock, schedule=schedule)
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        worker.start()
-        try:
-            yield server.server_port
-        finally:
-            server.shutdown()
-            worker.join()
-
-
-def request(port, method="POST", path="/jobs", body=BODY, headers=HEADERS):
-    conn = HTTPConnection("127.0.0.1", port, timeout=10)
-    try:
-        conn.request(method, path, json.dumps(body) if method == "POST" else None, headers)
-        response = conn.getresponse()
-        assert response.headers.get_content_type() == "application/json"
-        assert response.getheader("Cache-Control") == "no-store"
-        raw = response.read()
-        if method == "HEAD":
-            assert raw == b""
-            return response.status, None
-        return response.status, json.loads(raw)
-    finally:
-        conn.close()
+from tests.http_helpers import BODY, HEADERS, request, running
 
 
 def test_concurrent_creation_and_replay_after_restart(tmp_path):
@@ -153,25 +111,54 @@ def test_contract_routes_and_response_fields(tmp_path):
     docs = Path(__file__).resolve().parents[1] / "docs/api"
     profile = yaml.safe_load((docs / "jobs-runtime.yaml").read_text("utf8"))
     design = yaml.safe_load((docs / "openapi.yaml").read_text("utf8"))
+    schemas = design["components"]["schemas"]
+    routes = {}
+    for path, item in profile["paths"].items():
+        if "$ref" in item:
+            assert item["$ref"] == "./openapi.yaml#/paths/" + path.replace("/", "~1")
+            item = design["paths"][path]
+        for method in ("get", "post"):
+            if method in item:
+                routes[method, path] = item[method]["responses"]
+
     with running(tmp_path / "db") as port:
-        job_id = None
-        for path, item in profile["paths"].items():
-            method = "post" if "post" in item else "get"
-            status, body = request(port, method.upper(), path.replace("{id}", job_id or ""))
-            assert str(status) in item[method]["responses"] and status < 300
+        job_id = proposal_id = None
+        for method, path in [
+            ("get", "/live"), ("get", "/ready"), ("post", "/jobs"),
+            ("get", "/jobs/{id}"), ("get", "/jobs/{id}/result"),
+            ("post", "/jobs/{id}/proposal"), ("get", "/jobs/{id}/proposal"),
+            ("post", "/jobs/{id}/proposal/decision"),
+        ]:
+            responses = routes.pop((method, path))
+            url = path.replace("{id}", job_id or "")
+            if "/proposal" in path:
+                headers = {"X-User-Id": "operator", "X-User-Role": "admin"}
+                payload = None
+                if path.endswith("/decision"):
+                    headers["Content-Type"] = "application/json"
+                    payload = {"proposal_id": proposal_id, "decision": "accept", "comment": "Проверено"}
+                status, body = request(port, method.upper(), url, payload, headers)
+                assert str(status) in responses and status < 300
+                assert set(body) == set(schemas["ProposalRecord"]["required"])
+                assert body["job_id"] == job_id
+                assert body["status"] in schemas["ProposalStatus"]["enum"]
+                proposal_id = body["proposal_id"]
+                continue
+            status, body = request(port, method.upper(), url)
+            assert str(status) in responses and status < 300
             if path in ("/live", "/ready"):
                 assert body == {"status": "alive" if path == "/live" else "ready"}
                 continue
             job_id = body["job_id"]
             if path.endswith("/result"):
-                schema = item[method]["responses"]["200"]["content"]["application/json"]["schema"]
+                schema = responses["200"]["content"]["application/json"]["schema"]
                 assert set(body) == set(schema["required"])
                 assert all(set(check) == set(schema["properties"]["checks"]["items"]["required"])
                            for check in body["checks"])
             else:
-                schemas = design["components"]["schemas"]
                 assert set(body) == set(schemas["Job"]["required"] + schemas["IntervalFields"]["required"])
                 assert body["status"] in schemas["JobStatus"]["enum"]
+        assert not routes, "Каждый маршрут исполняемого профиля должен быть проверен"
 
 
 def test_denial_snapshot_and_rollback(tmp_path):

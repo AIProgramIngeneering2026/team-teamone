@@ -9,6 +9,7 @@ import re
 from typing import Any, Literal
 from uuid import uuid4
 
+from ..advisor import AdvisorTimeoutError, InvalidAdvisorResponse, JobNotCompletedError
 from ..dispatcher import DispatchInProgress, PayloadMismatch, SlotConflict, ValidationError
 from ..job import AccessDenied, CheckInWindowClosed, InvalidStateTransition
 from ..registry import UnknownOperation
@@ -165,6 +166,18 @@ class JobNotFoundError(ApiError):
     status_code = 404
     code = "JOB_NOT_FOUND"
     default_message = "Бронь не найдена."
+
+
+class ProposalNotFoundError(ApiError):
+    status_code = 404
+    code = "PROPOSAL_NOT_FOUND"
+    default_message = "Предложение для этой заявки не найдено."
+
+
+class DecisionConflictError(ApiError):
+    status_code = 409
+    code = "DECISION_CONFLICT"
+    default_message = "Решение уже сохранено с другим выбором или комментарием."
 
 
 class SpaceNotFoundError(ApiError):
@@ -440,6 +453,15 @@ def map_exception_to_error(
             correlation_id=cid,
             errors=errors,
         )
+
+    if isinstance(exc, JobNotCompletedError):
+        return HttpErrorResponse(409, exc.code, "Проверки заявки ещё не завершены.", cid)
+
+    if isinstance(exc, AdvisorTimeoutError):
+        return HttpErrorResponse(504, exc.code, "Агент не ответил вовремя.", cid)
+
+    if isinstance(exc, InvalidAdvisorResponse):
+        return HttpErrorResponse(502, exc.code, "Ответ агента не прошёл проверку.", cid)
 
     if isinstance(exc, ValidationError):
         field = exc.field if isinstance(exc.field, str) else ""

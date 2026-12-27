@@ -5,11 +5,17 @@ import re
 from uuid import uuid4
 
 from .access_rights import AccessRightsTool
+from .advisor import (
+    ADVISOR_TOOL_NAME, COMPLETED_JOB_STATUSES, BookingAdvisorService,
+    JobNotCompletedError, MockBookingAdvisorTool,
+)
 from .api.errors import (
+    DecisionConflictError, ProposalNotFoundError,
     ExternalScheduleTimeoutError, ExternalScheduleUnavailableError, GatewayContextError,
     JobNotFoundError, SpaceNotFoundError, invalid_field, map_tool_result_to_error,
 )
 from .observability import emit_event, get_correlation_id, set_job_id
+from .registry import Registry
 from .storage import compute_payload_hash, open_repository
 from .storage.repository import SqlBookingService
 
@@ -55,9 +61,31 @@ def job_body(job):
             "end_time": job.params.end_time.isoformat(), "status": job.status}
 
 
+def parse_decision(body):
+    if not isinstance(body, dict):
+        raise invalid_field("")
+    for field in body:
+        if field not in {"proposal_id", "decision", "comment"}:
+            raise invalid_field("/" + field.replace("~", "~0").replace("/", "~1"))
+    # Проверяем пробелы без нормализации: при повторе сравнивается точный комментарий.
+    # NUL и одиночные суррогаты не представимы в PostgreSQL TEXT с кодировкой UTF-8.
+    for field, limit in (("proposal_id", 128), ("comment", 500)):
+        value = body.get(field)
+        if (not isinstance(value, str) or not value.strip() or len(value) > limit
+                or re.search(r"[\x00\ud800-\udfff]", value)):
+            raise invalid_field("/" + field)
+    if body.get("decision") not in ("accept", "reject"):
+        raise invalid_field("/decision")
+    return body
+
+
 class BookingAPI:
-    def __init__(self, db_path, *, clock=None, schedule=None):
+    def __init__(self, db_path, *, clock=None, schedule=None, advisor=None):
         self.store = open_repository(db_path)
+        if advisor is None:
+            registry = Registry({ADVISOR_TOOL_NAME: MockBookingAdvisorTool()})
+            advisor = BookingAdvisorService(registry.resolve(ADVISOR_TOOL_NAME))
+        self.advisor = advisor
         self.service = SqlBookingService(
             self.store, clock or ServerClock(), schedule=schedule or UnconfiguredSchedule()
         )
@@ -140,3 +168,47 @@ class BookingAPI:
                       for item in job.history]
             return 200, {"job_id": job_id, "status": job.status, "checks": checks}
         return 200, job_body(job)
+
+    def _operator_job(self, context, job_id):
+        if context.role != "admin":
+            raise GatewayContextError()
+        job = self.store.get(job_id)
+        if job is None:
+            raise JobNotFoundError()
+        set_job_id(job_id)
+        return job
+
+    def analyze(self, context, job_id):
+        job = self._operator_job(context, job_id)
+        if job.status not in COMPLETED_JOB_STATUSES:
+            raise JobNotCompletedError()
+        record = self.store.get_proposal(job_id)
+        created = False
+        if record is None:
+            # Не удерживаем блокировку записи БД во время вызова Tool.
+            advice = self.advisor.analyze(job)
+            record, created = self.store.save_proposal(job_id, advice)
+        emit_event("job_proposal", component="job_api", operation="analyze_job",
+                   job_id=job_id, proposal_id=record["proposal_id"],
+                   outcome="created" if created else "replayed")
+        return (201 if created else 200), record
+
+    def read_proposal(self, context, job_id):
+        self._operator_job(context, job_id)
+        record = self.store.get_proposal(job_id)
+        if record is None:
+            raise ProposalNotFoundError()
+        return 200, record
+
+    def decide(self, context, job_id, body):
+        self._operator_job(context, job_id)
+        fields = parse_decision(body)
+        record = self.store.save_decision(job_id, decided_by=context.user_id, **fields)
+        if record is None:
+            raise ProposalNotFoundError()
+        saved = record["operator_decision"]
+        if saved["decision"] != fields["decision"] or saved["comment"] != fields["comment"]:
+            raise DecisionConflictError()
+        emit_event("proposal_decision", component="job_api", operation="decide_job_proposal",
+                   job_id=job_id, proposal_id=record["proposal_id"], outcome=saved["decision"])
+        return 200, record

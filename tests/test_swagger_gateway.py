@@ -38,3 +38,30 @@ def test_correlation_id_from_api(status, correlation_id):
             finally:
                 client.close()
                 thread.join()
+
+
+@pytest.mark.parametrize("method, suffix, body", [
+    ("POST", "/proposal", None),
+    ("GET", "/proposal", None),
+    ("POST", "/proposal/decision", b'{"proposal_id":"p","decision":"accept","comment":"ok"}'),
+])
+def test_proposal_proxy(method, suffix, body):
+    path = "/jobs/job-1" + suffix
+    headers = {"X-User-Id": "operator", "X-User-Role": "admin", "X-Correlation-ID": "request-1"}
+    if body:
+        headers["Content-Type"] = "application/json"
+    with patch("swagger_gateway.api_request", return_value=(200, b"{}", "request-1")) as api, \
+            HTTPServer(("127.0.0.1", 0), SwaggerHandler) as server:
+        server.timeout = 3
+        thread = Thread(target=server.handle_request)
+        thread.start()
+        client = HTTPConnection(*server.server_address, timeout=3)
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            client.request(method, path, body, {**headers, "Origin": origin})
+            response = client.getresponse()
+            assert response.status == 200 and response.read() == b"{}"
+            api.assert_called_once_with(method, path, headers, body)
+        finally:
+            client.close()
+            thread.join()

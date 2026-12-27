@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: CampusSpot Jobs HTTP API
-  version: 0.1.0
-  description: Исполняемый профиль API практики 4. Время имеет точность до микросекунд.
+  version: 0.2.0
+  description: Исполняемый профиль API бронирования и анализа заявок. Время имеет точность до микросекунд.
 security:
   - TrustedGateway: []
 components:
@@ -17,6 +17,10 @@ components:
         application/json:
           schema: {$ref: './openapi.yaml#/components/schemas/Job'}
 paths:
+  /jobs/{id}/proposal:
+    $ref: './openapi.yaml#/paths/~1jobs~1{id}~1proposal'
+  /jobs/{id}/proposal/decision:
+    $ref: './openapi.yaml#/paths/~1jobs~1{id}~1proposal~1decision'
   /live:
     get:
       operationId: liveness

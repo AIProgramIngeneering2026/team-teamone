@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+from shutil import copyfile
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from threading import Thread
 
 import pytest
 
+from campusspot.api.errors import DecisionConflictError, GatewayContext, ProposalNotFoundError
 from campusspot.http_api import BookingHandler
 from campusspot.job_api import BookingAPI
 from campusspot.limit_check import FixedClock
@@ -115,12 +117,21 @@ def test_transfer_and_booking(cluster, tmp_path):
     created = old.create("alice", "student", "booking-1", BODY)
     assert created[0] == 201
     job_id = created[1]["job_id"]
+    operator = GatewayContext("operator", "admin")
+    _, proposal = old.analyze(operator, job_id)
+    decision = {"proposal_id": proposal["proposal_id"], "decision": "accept", "comment": "Проверено"}
+    saved = old.decide(operator, job_id, decision)
     with running():
         counts = transfer(source, url)
+        assert counts["job_proposals"] == counts["proposal_decisions"] == 1
         assert counts["jobs"] == counts["idempotency_keys"] == 1
         assert counts["job_check_history"] > 0
         assert migrate_database(url) == []
         api = BookingAPI(url, clock=CLOCK)
+        assert api.read_proposal(operator, job_id) == saved
+        assert api.decide(operator, job_id, decision) == saved
+        with pytest.raises(DecisionConflictError):
+            api.decide(operator, job_id, dict(decision, decision="reject"))
         with serve(api) as port:
             status, job = get(port, f"/jobs/{job_id}", {
                 "X-User-Id": "alice", "X-User-Role": "student",
@@ -139,6 +150,41 @@ def test_transfer_and_booking(cluster, tmp_path):
             first, second = pool.map(book, range(2))
         assert first == second and first[0] == 201
         assert api.store.count_active_by_user("bob") == 1
+
+
+def test_upgrade_completed_booking(cluster, tmp_path, monkeypatch):
+    from campusspot.storage import postgres
+
+    url, running = cluster
+    operator = GatewayContext("operator", "admin")
+    for name in ("001_initial_schema.sql", "002_seed_spaces.sql"):
+        copyfile(postgres.MIGRATIONS / name, tmp_path / name)
+    with running():
+        with monkeypatch.context() as patch:
+            patch.setattr(postgres, "MIGRATIONS", tmp_path)
+            migrate_database(url)
+        old = BookingAPI(url, clock=CLOCK)
+        status, job = old.create("alice", "student", "old", BODY)
+        assert status == 201
+        job_id = job["job_id"]
+        before = old.read("alice", job_id, result=True)
+        assert migrate_database(url) == ["003_job_proposals.sql"]
+        api = BookingAPI(url, clock=CLOCK)
+        assert api.read("alice", job_id, result=True) == before
+        with pytest.raises(ProposalNotFoundError):
+            api.read_proposal(operator, job_id)
+        status, pending = api.analyze(operator, job_id)
+        assert status == 201
+        rejected = api.decide(operator, job_id, {
+            "proposal_id": pending["proposal_id"], "decision": "reject", "comment": "Проверю вручную",
+        })
+        assert rejected[1]["status"] == "REJECTED"
+    with running():
+        assert migrate_database(url) == []
+        restarted = BookingAPI(url)
+        assert restarted.read_proposal(operator, job_id) == rejected
+        assert restarted.read("alice", job_id) == (200, job)
+        assert restarted.read("alice", job_id, result=True) == before
 
 
 def test_readiness_recovers_without_app_restart(cluster):
